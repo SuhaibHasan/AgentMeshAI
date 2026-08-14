@@ -157,6 +157,7 @@ class Agent:
         run_id: Optional[str] = None,
         *,
         replay_from: Optional[PathLike] = None,
+        event_log: Optional[EventLog] = None,
     ) -> RunState:
         """Run the agent until it answers, is halted, or needs approval.
 
@@ -167,6 +168,9 @@ class Agent:
                 calls. Model and tool responses are served from the
                 recording, so the run reproduces without touching the
                 network.
+            event_log: Log to record into. Supply a shared one to record
+                several agents into a single replayable log, as the
+                orchestrator does; otherwise one is created per run.
 
         Returns:
             The final :class:`~agentmeshai.models.RunState`. A run halted by
@@ -188,13 +192,13 @@ class Agent:
         replay = ReplayLog(replay_from) if replay_from is not None else None
         # The replay log is an oracle, not this run's log: a replayed run
         # records its own events so the event sequence matches the original.
-        log = EventLog(
+        log = event_log if event_log is not None else EventLog(
             path=None if replay is not None else self.event_log_path,
             run_id=state.run_id,
         )
         started = self._time_fn()
 
-        self._log(log, EventType.AGENT_START, {"goal": goal})
+        self._log(log, EventType.AGENT_START, {"goal": goal}, run_id=state.run_id)
 
         try:
             self._loop(goal, state, log, replay, started)
@@ -208,6 +212,7 @@ class Agent:
                 log,
                 EventType.AGENT_ERROR,
                 {"error": f"{type(exc).__name__}: {exc}"},
+                run_id=state.run_id,
             )
             state.status = RunStatus.FAILED
 
@@ -248,16 +253,23 @@ class Agent:
 
         while True:
             try:
+                # This run's own spend, not the log's: a shared
+                # orchestration log also holds every other node's cost, and
+                # charging that against one agent's ceiling would halt it
+                # for work it never did. The orchestrator's global guard is
+                # what watches the total.
                 self.budget_guard.check(
-                    log.total_cost_usd, step, self._time_fn() - started
+                    state.total_cost_usd, step, self._time_fn() - started
                 )
             except BudgetExceededError as err:
                 # The guard's payload is already event-shaped; log it as-is.
-                self._log(log, err.event_type, err.to_payload())
+                self._log(
+                    log, err.event_type, err.to_payload(), run_id=state.run_id
+                )
                 state.status = RunStatus.BUDGET_EXCEEDED
                 return
 
-            response = self._call_model(messages, tools, log, replay)
+            response = self._call_model(messages, tools, log, replay, state)
             step += 1
 
             if response.get("stop_reason") != "tool_use":
@@ -266,6 +278,7 @@ class Agent:
                     log,
                     EventType.AGENT_COMPLETE,
                     {"final_answer": state.final_answer, "steps": step},
+                    run_id=state.run_id,
                 )
                 state.status = RunStatus.COMPLETE
                 return
@@ -322,7 +335,9 @@ class Agent:
         try:
             self.permission_guard.check(name)
         except PermissionDeniedError as err:
-            self._log(log, err.event_type, err.to_payload())
+            self._log(
+                log, err.event_type, err.to_payload(), run_id=state.run_id
+            )
             state.status = RunStatus.FAILED
             return None
 
@@ -330,6 +345,7 @@ class Agent:
             log,
             EventType.TOOL_CALL,
             {"tool_name": name, "params": params, "tool_use_id": block.get("id")},
+            run_id=state.run_id,
         )
 
         result = self._resolve_tool(name, params, replay)
@@ -339,7 +355,11 @@ class Agent:
             # human", carried across module boundaries by the ToolResult.
             err = ApprovalRequiredError.from_result(result, params)
             approval_event = self._log(
-                log, err.event_type, err.to_payload(), parent=call_event
+                log,
+                err.event_type,
+                err.to_payload(),
+                run_id=state.run_id,
+                parent=call_event,
             )
             if self.approval_manager is not None:
                 self.approval_manager.request(
@@ -352,7 +372,9 @@ class Agent:
             state.status = RunStatus.WAITING_APPROVAL
             return None
 
-        self._log_tool_result(log, name, params, result, block, call_event)
+        self._log_tool_result(
+            log, name, params, result, block, call_event, state.run_id
+        )
 
         return _tool_result_block(block.get("id"), result)
 
@@ -364,6 +386,7 @@ class Agent:
         result: ToolResult,
         block: dict[str, Any],
         call_event: Optional[Event],
+        run_id: str,
     ) -> Event:
         """Record a resolved tool call.
 
@@ -381,6 +404,7 @@ class Agent:
                 "response": {"result": result.result, "error": result.error},
                 "latency_ms": result.latency_ms,
             },
+            run_id=run_id,
             parent=call_event,
         )
 
@@ -392,6 +416,7 @@ class Agent:
         tools: list[dict[str, Any]],
         log: EventLog,
         replay: Optional[ReplayLog],
+        state: RunState,
     ) -> dict[str, Any]:
         """Issue one model call — or serve it from the recording — and log it."""
         request: dict[str, Any] = {
@@ -418,6 +443,7 @@ class Agent:
                 "request_hash": input_hash,
                 "message_count": len(messages),
             },
+            run_id=state.run_id,
         )
 
         if replay is not None:
@@ -428,7 +454,7 @@ class Agent:
             response = _normalize_response(self.client.messages.create(**request))
 
         usage = response.get("usage") or {}
-        self._log(
+        response_event = self._log(
             log,
             EventType.LLM_CALL,
             {
@@ -440,8 +466,12 @@ class Agent:
                 "output_tokens": usage.get("output_tokens", 0),
                 "stop_reason": response.get("stop_reason"),
             },
+            run_id=state.run_id,
             parent=request_event,
         )
+        # Accumulated per run so the agent's own ceiling is measured against
+        # its own spend even when the log is shared.
+        state.total_cost_usd += response_event.payload.get("cost_usd", 0.0)
         return response
 
     # -- tools -------------------------------------------------------------
@@ -528,6 +558,7 @@ class Agent:
             goal=run_state.goal,
             status=RunStatus.RUNNING,
             run_id=run_state.run_id,
+            total_cost_usd=run_state.total_cost_usd,
             final_answer=run_state.final_answer,
         )
         log = self._seeded_log(run_state)
@@ -544,7 +575,9 @@ class Agent:
 
         if approved:
             result = self._execute_approved(tool_name, params)
-            self._log_tool_result(log, tool_name, params, result, block, None)
+            self._log_tool_result(
+                log, tool_name, params, result, block, None, resumed.run_id
+            )
             outcome = _tool_result_block(block.get("id"), result)
         else:
             # Denial is fed back as a failed tool result rather than ending
@@ -578,6 +611,7 @@ class Agent:
                 log,
                 EventType.AGENT_ERROR,
                 {"error": f"{type(exc).__name__}: {exc}"},
+                run_id=resumed.run_id,
             )
             resumed.status = RunStatus.FAILED
 
@@ -630,6 +664,7 @@ class Agent:
                 "approved": approved,
                 "resolver_note": resolver_note,
             },
+            run_id=context.run_id,
         )
 
     def _execute_approved(
@@ -765,22 +800,34 @@ class Agent:
         event_type: EventType,
         payload: dict[str, Any],
         *,
+        run_id: str,
         parent: Optional[Event] = None,
     ) -> Event:
-        """Append an event for this agent and return it."""
+        """Append an event for this run and return it.
+
+        The run id is stamped explicitly rather than left to the log to
+        fill in: an orchestrated run shares one log across nodes, and
+        without this every node's events would inherit the orchestration's
+        id and stop being attributable to the node that produced them.
+        """
         event = Event(
             type=event_type,
             agent_name=self.config.name,
             payload=payload,
             parent_event_id=parent.id if parent is not None else None,
+            run_id=run_id,
         )
         log.append(event)
         return event
 
     def _finalize(self, state: RunState, log: EventLog) -> RunState:
-        """Copy the log's events and cost onto the run state."""
-        state.events = log.get_events()
-        state.total_cost_usd = log.total_cost_usd
+        """Copy this run's own events onto the run state.
+
+        Scoped by run id, not the whole log: with a shared orchestration
+        log, an unscoped copy would hand every node every other node's
+        events. Cost is accumulated as the run goes, for the same reason.
+        """
+        state.events = log.get_events(state.run_id)
         return state
 
     def __repr__(self) -> str:

@@ -38,8 +38,15 @@ tracking; the tool registry — schema/implementation registration, Anthropic
 failures into results instead of exceptions; the guardrails — hard budget
 ceilings, tool allowlists, and approval gating; and the single-agent loop,
 which ties all of the above together, can replay a recorded run without
-issuing a call, and can pause for human sign-off and resume afterwards.
-The orchestrator module is still a stub.
+issuing a call, and can pause for human sign-off and resume afterwards; and
+the orchestrator — a task DAG whose independent nodes run concurrently,
+passing each node's answer into its dependents' goals.
+
+Every agent in an orchestrated run records into one shared event log, so
+the whole multi-agent execution is a single ordered, replayable sequence
+rather than a pile of per-agent logs that cannot be reassembled. Events stay
+attributable per node through their run ids, and a global budget ceiling
+applies on top of each agent's own.
 
 A run that hits a gated tool returns `WAITING_APPROVAL` without executing
 it, and `ApprovalManager` queues the request for a reviewer.

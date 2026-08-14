@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator, NamedTuple, Optional, Union
@@ -368,13 +369,18 @@ class EventLog:
         )
         self._events: list[Event] = []
         self._next_seq: int = 0
+        # One orchestrated run shares a single log across agents running in
+        # parallel threads, so sequence assignment, the in-memory list, and
+        # the file write have to happen as one atomic step.
+        self._lock = threading.Lock()
 
     # -- properties --------------------------------------------------------
 
     @property
     def events(self) -> list[Event]:
         """All events held by this log, in append order (a shallow copy)."""
-        return list(self._events)
+        with self._lock:
+            return list(self._events)
 
     @property
     def total_cost_usd(self) -> float:
@@ -401,18 +407,19 @@ class EventLog:
             UnknownModelError: If a billable ``LLM_CALL`` names a model with
                 no pricing entry.
         """
-        if event.seq is None:
-            event.seq = self._next_seq
-        self._next_seq = max(self._next_seq, event.seq + 1)
+        with self._lock:
+            if event.seq is None:
+                event.seq = self._next_seq
+            self._next_seq = max(self._next_seq, event.seq + 1)
 
-        if event.run_id is None:
-            event.run_id = self.run_id
+            if event.run_id is None:
+                event.run_id = self.run_id
 
-        self._price(event)
-        self._events.append(event)
+            self._price(event)
+            self._events.append(event)
 
-        if self.path is not None:
-            self._persist(event)
+            if self.path is not None:
+                self._persist(event)
 
     def _price(self, event: Event) -> None:
         """Price an ``LLM_CALL`` event and record its cost in the payload."""
@@ -453,7 +460,8 @@ class EventLog:
         Returns:
             The matching events, ordered by their sequence numbers.
         """
-        events = self._events
+        with self._lock:
+            events = list(self._events)
         if run_id is not None:
             events = [event for event in events if event.run_id == run_id]
         return sorted(events, key=lambda event: event.seq or 0)
