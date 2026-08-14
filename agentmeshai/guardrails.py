@@ -13,9 +13,12 @@ programmatically. Use :meth:`GuardrailError.to_payload` to get that dict.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Optional
 
-from .models import EventType, ToolResult
+from .event_log import EventLog
+from .models import Event, EventType, ToolResult
 
 # Single source of truth for "does this outcome mean a human must approve
 # something": registry.requires_approval. ApprovalRequiredError carries the
@@ -24,10 +27,12 @@ from .models import EventType, ToolResult
 from .registry import requires_approval
 
 __all__ = [
+    "ApprovalManager",
     "ApprovalRequiredError",
     "BudgetExceededError",
     "BudgetGuard",
     "GuardrailError",
+    "PendingApproval",
     "PermissionDeniedError",
     "PermissionGuard",
     "raise_if_approval_required",
@@ -383,3 +388,200 @@ def raise_if_approval_required(
     if requires_approval(result):
         raise ApprovalRequiredError.from_result(result, params)
     return result
+
+
+@dataclass
+class PendingApproval:
+    """One tool call waiting on a human decision.
+
+    Attributes:
+        run_id: Run that paused.
+        event_id: Id of the ``APPROVAL_REQUESTED`` event that paused it —
+            the handle used to resolve this specific request.
+        tool_name: Tool awaiting approval.
+        params: Arguments it would be called with.
+        agent_name: Agent that requested it.
+        requested_at: When the pause happened.
+        approved: The decision, or ``None`` while still pending.
+        resolver_note: Free-text reason recorded with the decision.
+        resolved_at: When the decision was made, if it has been.
+    """
+
+    run_id: str
+    event_id: str
+    tool_name: str
+    params: dict[str, Any]
+    agent_name: str = ""
+    requested_at: datetime = field(
+        default_factory=lambda: datetime.now(timezone.utc)
+    )
+    approved: Optional[bool] = None
+    resolver_note: str = ""
+    resolved_at: Optional[datetime] = None
+
+    @property
+    def is_pending(self) -> bool:
+        """Whether this request is still awaiting a decision."""
+        return self.approved is None
+
+    def to_payload(self) -> dict[str, Any]:
+        """Return the decision as a JSON-safe event payload."""
+        return {
+            "run_id": self.run_id,
+            "approval_event_id": self.event_id,
+            "tool_name": self.tool_name,
+            "params": self.params,
+            "approved": self.approved,
+            "resolver_note": self.resolver_note,
+        }
+
+
+class ApprovalManager:
+    """Tracks tool calls paused for human sign-off, across runs.
+
+    Requests are held in a plain dict keyed by ``(run_id, event_id)``.
+    That is deliberately the simplest thing that works for a single
+    process: a production deployment would back this with a database or a
+    queue, so approvals survive a restart and can be resolved by a
+    different process than the one that paused.
+    """
+
+    def __init__(self, log: Optional[EventLog] = None) -> None:
+        """Create a manager.
+
+        Args:
+            log: Default event log to record decisions to. Runs each have
+                their own log, so :meth:`resolve` also takes one per call.
+        """
+        self.log = log
+        self._pending: dict[tuple[str, str], PendingApproval] = {}
+
+    def request(
+        self,
+        run_id: str,
+        event_id: str,
+        tool_name: str,
+        params: dict[str, Any],
+        *,
+        agent_name: str = "",
+    ) -> PendingApproval:
+        """Record a tool call as awaiting approval.
+
+        Args:
+            run_id: Run that paused.
+            event_id: Id of the ``APPROVAL_REQUESTED`` event.
+            tool_name: Tool awaiting approval.
+            params: Arguments it would be called with.
+            agent_name: Agent that requested it.
+
+        Returns:
+            The stored request.
+        """
+        pending = PendingApproval(
+            run_id=run_id,
+            event_id=event_id,
+            tool_name=tool_name,
+            params=dict(params),
+            agent_name=agent_name,
+        )
+        self._pending[(run_id, event_id)] = pending
+        return pending
+
+    def get(self, run_id: str, event_id: str) -> Optional[PendingApproval]:
+        """Return a request by its handle, resolved or not.
+
+        Args:
+            run_id: Run the request belongs to.
+            event_id: Id of the ``APPROVAL_REQUESTED`` event.
+
+        Returns:
+            The request, or ``None`` if there is no such handle.
+        """
+        return self._pending.get((run_id, event_id))
+
+    def list_pending(
+        self, run_id: Optional[str] = None
+    ) -> list[PendingApproval]:
+        """Return every request still awaiting a decision.
+
+        Args:
+            run_id: Restrict to one run. When omitted, requests from every
+                run are returned — the queue a human reviewer works from.
+
+        Returns:
+            Unresolved requests, oldest first.
+        """
+        pending = [
+            request
+            for request in self._pending.values()
+            if request.is_pending
+            and (run_id is None or request.run_id == run_id)
+        ]
+        return sorted(pending, key=lambda request: request.requested_at)
+
+    def resolve(
+        self,
+        run_id: str,
+        event_id: str,
+        approved: bool,
+        resolver_note: str = "",
+        *,
+        log: Optional[EventLog] = None,
+    ) -> Event:
+        """Approve or deny a pending request and record the decision.
+
+        Args:
+            run_id: Run the request belongs to.
+            event_id: Id of the ``APPROVAL_REQUESTED`` event.
+            approved: The decision.
+            resolver_note: Why, for the audit trail.
+            log: Event log to append the decision to. Falls back to the
+                manager's own log; when neither is set the event is
+                returned without being recorded.
+
+        Returns:
+            The ``APPROVAL_GRANTED`` or ``APPROVAL_DENIED`` event.
+
+        Raises:
+            KeyError: If no such request exists.
+            ValueError: If the request was already resolved. Re-deciding
+                would let a denied call be quietly approved afterwards.
+        """
+        request = self._pending.get((run_id, event_id))
+        if request is None:
+            raise KeyError(
+                f"No approval request for run {run_id!r} event {event_id!r}."
+            )
+        if not request.is_pending:
+            raise ValueError(
+                f"Approval for {request.tool_name!r} in run {run_id!r} was "
+                f"already resolved (approved={request.approved})."
+            )
+
+        request.approved = approved
+        request.resolver_note = resolver_note
+        request.resolved_at = datetime.now(timezone.utc)
+
+        event = Event(
+            type=(
+                EventType.APPROVAL_GRANTED
+                if approved
+                else EventType.APPROVAL_DENIED
+            ),
+            agent_name=request.agent_name,
+            payload=request.to_payload(),
+            parent_event_id=event_id,
+            run_id=run_id,
+        )
+
+        destination = log if log is not None else self.log
+        if destination is not None:
+            destination.append(event)
+        return event
+
+    def __len__(self) -> int:
+        """Number of tracked requests, resolved and pending alike."""
+        return len(self._pending)
+
+    def __repr__(self) -> str:
+        return f"ApprovalManager(pending={len(self.list_pending())})"

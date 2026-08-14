@@ -37,9 +37,17 @@ tracking; the tool registry — schema/implementation registration, Anthropic
 `tools` rendering, a TTL result cache, and an executor that turns tool
 failures into results instead of exceptions; the guardrails — hard budget
 ceilings, tool allowlists, and approval gating; and the single-agent loop,
-which ties all of the above together and can replay a recorded run without
-issuing a call. The orchestrator module is still a stub, as is the flow for
-resuming a run that paused for approval.
+which ties all of the above together, can replay a recorded run without
+issuing a call, and can pause for human sign-off and resume afterwards.
+The orchestrator module is still a stub.
+
+A run that hits a gated tool returns `WAITING_APPROVAL` without executing
+it, and `ApprovalManager` queues the request for a reviewer.
+`Agent.resume(state, approved=...)` continues from there — rebuilding the
+conversation from the event log rather than from memory, so a pause
+survives a process restart. A denial is fed back to the model as a failed
+tool result explaining what happened, so it can route around the refusal
+instead of the run simply dying.
 
 Guardrail breaches raise structured exceptions rather than bare messages —
 each carries the limit or tool involved and the run state at the breach, and

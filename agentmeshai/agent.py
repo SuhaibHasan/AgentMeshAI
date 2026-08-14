@@ -23,7 +23,9 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from typing import Any, Callable, Iterable, Optional, Union
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Optional
 
 from .event_log import (
     EventLog,
@@ -34,6 +36,7 @@ from .event_log import (
     hash_input,
 )
 from .guardrails import (
+    ApprovalManager,
     ApprovalRequiredError,
     BudgetExceededError,
     BudgetGuard,
@@ -86,6 +89,7 @@ class Agent:
         event_log_path: Optional[PathLike] = None,
         max_tokens: int = DEFAULT_MAX_TOKENS,
         extra_request_params: Optional[dict[str, Any]] = None,
+        approval_manager: Optional[ApprovalManager] = None,
         time_fn: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -106,6 +110,9 @@ class Agent:
             extra_request_params: Merged into every request — the place to
                 opt into ``thinking``, ``output_config``, and similar,
                 which the framework deliberately does not impose.
+            approval_manager: Records paused tool calls so a human can find
+                and resolve them. When omitted, a pause is still logged as
+                an event; it just is not enqueued anywhere.
             time_fn: Monotonic clock, injectable for tests.
             sleep_fn: Sleep used for tool retry backoff, injectable for tests.
         """
@@ -125,9 +132,11 @@ class Agent:
         self.executor = SafeToolExecutor(
             config.requires_approval_for, sleep_fn=sleep_fn
         )
+        self.approval_manager = approval_manager
 
         self._client = client
         self._time_fn = time_fn
+        self._sleep_fn = sleep_fn
 
     # -- client ------------------------------------------------------------
 
@@ -214,10 +223,28 @@ class Agent:
         replay: Optional[ReplayLog],
         started: float,
     ) -> None:
-        """Drive the conversation until the run reaches a terminal state."""
-        messages: list[dict[str, Any]] = [{"role": "user", "content": goal}]
+        """Drive a fresh conversation until the run reaches a terminal state."""
+        self._run_loop(
+            state,
+            log,
+            replay,
+            started,
+            messages=[{"role": "user", "content": goal}],
+            step=0,
+        )
+
+    def _run_loop(
+        self,
+        state: RunState,
+        log: EventLog,
+        replay: Optional[ReplayLog],
+        started: float,
+        *,
+        messages: list[dict[str, Any]],
+        step: int,
+    ) -> None:
+        """Call the model and resolve tools until the run terminates."""
         tools = self.registry.to_anthropic_tools()
-        step = 0
 
         while True:
             try:
@@ -245,17 +272,36 @@ class Agent:
 
             messages.append({"role": "assistant", "content": response["content"]})
 
-            tool_results: list[dict[str, Any]] = []
-            for block in response["content"]:
-                if block.get("type") != "tool_use":
-                    continue
-
-                outcome = self._handle_tool_use(block, state, log, replay)
-                if outcome is None:
-                    return  # halted: permission denied or awaiting approval
-                tool_results.append(outcome)
+            tool_results = self._process_blocks(
+                response["content"], state, log, replay
+            )
+            if tool_results is None:
+                return  # halted: permission denied or awaiting approval
 
             messages.append({"role": "user", "content": tool_results})
+
+    def _process_blocks(
+        self,
+        blocks: list[dict[str, Any]],
+        state: RunState,
+        log: EventLog,
+        replay: Optional[ReplayLog],
+    ) -> Optional[list[dict[str, Any]]]:
+        """Resolve every tool_use block in one assistant turn.
+
+        Returns:
+            The ``tool_result`` blocks to send back, or ``None`` if the run
+            halted partway through.
+        """
+        results: list[dict[str, Any]] = []
+        for block in blocks:
+            if block.get("type") != "tool_use":
+                continue
+            outcome = self._handle_tool_use(block, state, log, replay)
+            if outcome is None:
+                return None
+            results.append(outcome)
+        return results
 
     def _handle_tool_use(
         self,
@@ -292,30 +338,51 @@ class Agent:
             # Same convention as the executor: one definition of "needs a
             # human", carried across module boundaries by the ToolResult.
             err = ApprovalRequiredError.from_result(result, params)
-            self._log(log, err.event_type, err.to_payload(), parent=call_event)
+            approval_event = self._log(
+                log, err.event_type, err.to_payload(), parent=call_event
+            )
+            if self.approval_manager is not None:
+                self.approval_manager.request(
+                    state.run_id,
+                    approval_event.id,
+                    name,
+                    params,
+                    agent_name=self.config.name,
+                )
             state.status = RunStatus.WAITING_APPROVAL
             return None
 
-        self._log(
+        self._log_tool_result(log, name, params, result, block, call_event)
+
+        return _tool_result_block(block.get("id"), result)
+
+    def _log_tool_result(
+        self,
+        log: EventLog,
+        name: str,
+        params: dict[str, Any],
+        result: ToolResult,
+        block: dict[str, Any],
+        call_event: Optional[Event],
+    ) -> Event:
+        """Record a resolved tool call.
+
+        The ``tool_use_id`` is part of the payload so a paused run's
+        conversation can be rebuilt from the log alone — a tool result is
+        meaningless to the model without the call it answers.
+        """
+        return self._log(
             log,
             EventType.TOOL_RESULT,
             {
                 "tool_name": name,
+                "tool_use_id": block.get("id"),
                 "input_hash": _tool_hash(name, params),
                 "response": {"result": result.result, "error": result.error},
                 "latency_ms": result.latency_ms,
             },
             parent=call_event,
         )
-
-        return {
-            "type": "tool_result",
-            "tool_use_id": block.get("id"),
-            "content": _stringify(
-                result.error if result.error is not None else result.result
-            ),
-            "is_error": result.error is not None,
-        }
 
     # -- model calls -------------------------------------------------------
 
@@ -420,6 +487,276 @@ class Agent:
             self.cache.set(name, params, result.result)
         return result
 
+    # -- resume ------------------------------------------------------------
+
+    def resume(
+        self,
+        run_state: RunState,
+        approved: bool,
+        *,
+        resolver_note: str = "",
+        approval_manager: Optional[ApprovalManager] = None,
+    ) -> RunState:
+        """Continue a run that paused for approval.
+
+        The conversation is rebuilt from ``run_state.events`` rather than
+        held in memory between calls, so a run can be resumed by a
+        different process than the one that paused it — including one that
+        loaded the run back from its JSONL recording.
+
+        Args:
+            run_state: The paused state returned by :meth:`run`.
+            approved: Whether the human approved the gated call.
+            resolver_note: Why, recorded on the decision event.
+            approval_manager: Manager holding the pending request. Defaults
+                to the agent's own. The request is marked resolved when one
+                is found; a decision is recorded either way.
+
+        Returns:
+            The continued run's final state.
+
+        Raises:
+            ValueError: If the run is not waiting on an approval.
+        """
+        if run_state.status is not RunStatus.WAITING_APPROVAL:
+            raise ValueError(
+                f"Run {run_state.run_id!r} is {run_state.status.value}, not "
+                f"WAITING_APPROVAL — there is nothing to resume."
+            )
+
+        resumed = RunState(
+            goal=run_state.goal,
+            status=RunStatus.RUNNING,
+            run_id=run_state.run_id,
+            final_answer=run_state.final_answer,
+        )
+        log = self._seeded_log(run_state)
+        started = self._time_fn()
+
+        context = self._reconstruct(run_state)
+        self._record_decision(
+            context, approved, resolver_note, log, approval_manager
+        )
+
+        block = context.gated_block
+        tool_name = block.get("name", "")
+        params = block.get("input") or {}
+
+        if approved:
+            result = self._execute_approved(tool_name, params)
+            self._log_tool_result(log, tool_name, params, result, block, None)
+            outcome = _tool_result_block(block.get("id"), result)
+        else:
+            # Denial is fed back as a failed tool result rather than ending
+            # the run, so the model can explain or route around it.
+            outcome = {
+                "type": "tool_result",
+                "tool_use_id": block.get("id"),
+                "content": _denial_message(tool_name, resolver_note),
+                "is_error": True,
+            }
+
+        results = context.prior_results + [outcome]
+
+        remaining = self._process_blocks(
+            context.remaining_blocks, resumed, log, None
+        )
+        if remaining is None:
+            return self._finalize(resumed, log)  # paused or halted again
+        results.extend(remaining)
+
+        messages = context.messages + [{"role": "user", "content": results}]
+
+        try:
+            self._run_loop(
+                resumed, log, None, started, messages=messages, step=context.step
+            )
+        except (ReplayDivergenceError, ReplayMismatchError):
+            raise
+        except Exception as exc:  # noqa: BLE001 - recorded as AGENT_ERROR
+            self._log(
+                log,
+                EventType.AGENT_ERROR,
+                {"error": f"{type(exc).__name__}: {exc}"},
+            )
+            resumed.status = RunStatus.FAILED
+
+        return self._finalize(resumed, log)
+
+    def _record_decision(
+        self,
+        context: "_ResumeContext",
+        approved: bool,
+        resolver_note: str,
+        log: EventLog,
+        approval_manager: Optional[ApprovalManager],
+    ) -> None:
+        """Log APPROVAL_GRANTED or APPROVAL_DENIED for the paused call."""
+        manager = (
+            approval_manager
+            if approval_manager is not None
+            else self.approval_manager
+        )
+        pending = (
+            manager.get(context.run_id, context.approval_event_id)
+            if manager is not None
+            else None
+        )
+
+        if manager is not None and pending is not None and pending.is_pending:
+            manager.resolve(
+                context.run_id,
+                context.approval_event_id,
+                approved,
+                resolver_note,
+                log=log,
+            )
+            return
+
+        # No manager tracking this pause: record the decision anyway, so the
+        # event log stays a complete account of the run either way.
+        self._log(
+            log,
+            (
+                EventType.APPROVAL_GRANTED
+                if approved
+                else EventType.APPROVAL_DENIED
+            ),
+            {
+                "run_id": context.run_id,
+                "approval_event_id": context.approval_event_id,
+                "tool_name": context.gated_block.get("name"),
+                "params": context.gated_block.get("input") or {},
+                "approved": approved,
+                "resolver_note": resolver_note,
+            },
+        )
+
+    def _execute_approved(
+        self, tool_name: str, params: dict[str, Any]
+    ) -> ToolResult:
+        """Run a tool whose gate a human has just opened."""
+        try:
+            func = self.registry.get(tool_name)
+        except ToolNotFoundError as exc:
+            return ToolResult(
+                tool_name=tool_name, result=None, error=str(exc), latency_ms=0.0
+            )
+
+        # A one-off executor without this tool's gate: the standing executor
+        # would refuse it again, which is exactly what it is meant to do.
+        approved_executor = SafeToolExecutor(
+            self.executor.requires_confirmation - {tool_name},
+            sleep_fn=self._sleep_fn,
+        )
+        return approved_executor.execute(func, params, tool_name=tool_name)
+
+    def _seeded_log(self, run_state: RunState) -> EventLog:
+        """Return a log carrying the paused run's history.
+
+        Seeded with persistence off so replaying the history into it does
+        not duplicate it on disk; the file is reattached afterwards, so
+        only genuinely new events are appended to the recording.
+        """
+        log = EventLog(path=None, run_id=run_state.run_id)
+        for event in run_state.events:
+            log.append(event)
+        log.path = Path(self.event_log_path) if self.event_log_path else None
+        return log
+
+    def _reconstruct(self, run_state: RunState) -> "_ResumeContext":
+        """Rebuild the conversation as it stood when the run paused."""
+        events = sorted(run_state.events, key=lambda event: event.seq or 0)
+
+        approval = next(
+            (
+                event
+                for event in reversed(events)
+                if event.type is EventType.APPROVAL_REQUESTED
+            ),
+            None,
+        )
+        if approval is None:
+            raise ValueError(
+                f"Run {run_state.run_id!r} has no APPROVAL_REQUESTED event to "
+                f"resume from."
+            )
+
+        by_id = {event.id: event for event in events}
+        call_event = by_id.get(approval.parent_event_id or "")
+        if call_event is None:
+            raise ValueError(
+                f"The approval event in run {run_state.run_id!r} has no "
+                f"originating TOOL_CALL event to identify the gated call."
+            )
+        gated_id = call_event.payload.get("tool_use_id")
+
+        messages: list[dict[str, Any]] = [
+            {"role": "user", "content": run_state.goal}
+        ]
+        pending_results: list[dict[str, Any]] = []
+        assistant_blocks: list[dict[str, Any]] = []
+        step = 0
+
+        for event in events:
+            if (
+                event.type is EventType.LLM_CALL
+                and event.payload.get("phase") == "response"
+            ):
+                step += 1
+                if pending_results:
+                    messages.append(
+                        {"role": "user", "content": pending_results}
+                    )
+                    pending_results = []
+                response = event.payload.get("response") or {}
+                if response.get("stop_reason") == "tool_use":
+                    assistant_blocks = response.get("content") or []
+                    messages.append(
+                        {"role": "assistant", "content": assistant_blocks}
+                    )
+            elif event.type is EventType.TOOL_RESULT:
+                pending_results.append(
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": event.payload.get("tool_use_id"),
+                        "content": _stringify(
+                            (event.payload.get("response") or {}).get("error")
+                            or (event.payload.get("response") or {}).get("result")
+                        ),
+                        "is_error": bool(
+                            (event.payload.get("response") or {}).get("error")
+                        ),
+                    }
+                )
+
+        tool_uses = [
+            block for block in assistant_blocks if block.get("type") == "tool_use"
+        ]
+        index = next(
+            (
+                position
+                for position, block in enumerate(tool_uses)
+                if block.get("id") == gated_id
+            ),
+            None,
+        )
+        if index is None:
+            raise ValueError(
+                f"The gated tool call {gated_id!r} is not present in the "
+                f"paused turn of run {run_state.run_id!r}."
+            )
+
+        return _ResumeContext(
+            run_id=run_state.run_id,
+            approval_event_id=approval.id,
+            messages=messages,
+            prior_results=pending_results,
+            gated_block=tool_uses[index],
+            remaining_blocks=tool_uses[index + 1 :],
+            step=step,
+        )
+
     # -- bookkeeping -------------------------------------------------------
 
     def _log(
@@ -511,6 +848,46 @@ def _text_of(response: dict[str, Any]) -> str:
 def _tool_hash(name: str, params: dict[str, Any]) -> str:
     """Return the replay key for a tool call."""
     return hash_input({"tool_name": name, "params": params})
+
+
+def _tool_result_block(
+    tool_use_id: Optional[str], result: ToolResult
+) -> dict[str, Any]:
+    """Render a tool result as the content block sent back to the model."""
+    return {
+        "type": "tool_result",
+        "tool_use_id": tool_use_id,
+        "content": _stringify(
+            result.error if result.error is not None else result.result
+        ),
+        "is_error": result.error is not None,
+    }
+
+
+def _denial_message(tool_name: str, resolver_note: str) -> str:
+    """Explain a refused tool call to the model in terms it can act on."""
+    message = (
+        f"The call to {tool_name!r} was denied by a human reviewer and was "
+        f"not executed. Do not retry it. Continue using the tools you are "
+        f"permitted to use, or explain why you cannot proceed without this "
+        f"action."
+    )
+    if resolver_note:
+        message += f" Reviewer's note: {resolver_note}"
+    return message
+
+
+@dataclass
+class _ResumeContext:
+    """The conversation as it stood when a run paused for approval."""
+
+    run_id: str
+    approval_event_id: str
+    messages: list[dict[str, Any]]
+    prior_results: list[dict[str, Any]] = field(default_factory=list)
+    gated_block: dict[str, Any] = field(default_factory=dict)
+    remaining_blocks: list[dict[str, Any]] = field(default_factory=list)
+    step: int = 0
 
 
 def _stringify(value: Any) -> str:
