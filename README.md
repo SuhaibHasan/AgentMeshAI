@@ -33,10 +33,18 @@ plus the Python standard library. No other agent framework is pulled in.
 
 Early days. Implemented so far: the core data models; the event log —
 append-only recording, JSONL persistence, deterministic replay, and cost
-tracking; and the tool registry — schema/implementation registration,
-Anthropic `tools` rendering, a TTL result cache, and an executor that turns
-tool failures into results instead of exceptions. The agent, orchestrator,
-and guardrail modules are still stubs.
+tracking; the tool registry — schema/implementation registration, Anthropic
+`tools` rendering, a TTL result cache, and an executor that turns tool
+failures into results instead of exceptions; and the guardrails — hard
+budget ceilings, tool allowlists, and approval gating. The agent and
+orchestrator modules are still stubs.
+
+Guardrail breaches raise structured exceptions rather than bare messages —
+each carries the limit or tool involved and the run state at the breach, and
+renders itself as an event payload via `to_payload()`. Approval has exactly
+one definition across the codebase: `registry.requires_approval()` decides
+whether an outcome needs sign-off, and `ApprovalRequiredError` carries the
+`ToolResult` that predicate accepted rather than re-deriving the condition.
 
 The recording convention behind replay is deliberately small: an event's
 payload carries the hash of its inputs under `input_hash` and the value the
