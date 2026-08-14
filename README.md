@@ -6,13 +6,17 @@ LLM agents that you can actually trust in production.
 ## Why
 
 LangChain, CrewAI, and AutoGen make it easy to get multiple agents talking
-to each other. They make it much harder to answer three questions that
+to each other. They make it much harder to answer the questions that
 matter once you're not just demoing:
 
 - **What exactly happened, and can I make it happen again?** Runs are
   built around an append-only event log, so a run can be deterministically
   replayed from its recorded events instead of re-invoking non-deterministic
   LLM and tool calls.
+- **Where did my code stop matching what it used to do?** Replay doesn't
+  just reproduce a past run — it tells you the exact point where current
+  code stops matching recorded behavior. Divergence detection, not just
+  replay.
 - **Can a human step in before something irreversible happens?** Approval
   gates are a first-class part of agent configuration, not something you
   bolt on with callbacks. Any tool can be marked as requiring explicit
@@ -35,8 +39,15 @@ The recording convention behind replay is deliberately small: an event's
 payload carries the hash of its inputs under `input_hash` and the value the
 call returned under `response`. During replay, `ReplayLog` serves those
 recorded responses back keyed by `(event type, input hash)`, so a past run
-reproduces without issuing a single real call — and a call that doesn't match
-the recording raises rather than silently falling through to the network.
+reproduces without issuing a single real call.
+
+Replay is strict in both directions. A call whose inputs match nothing in the
+recording raises `ReplayMismatchError` rather than falling through to the
+network; a call that matches but has already consumed every response recorded
+for that key raises `ReplayDivergenceError`, carrying the run id, sequence
+number, and recorded-vs-requested counts of the step where the two runs parted
+ways. Passing `on_exhaustion="repeat_last"` restores the lenient behavior — an
+explicit choice, never a silent default.
 
 ```python
 from agentmeshai.event_log import EventLog, ReplayLog, hash_input

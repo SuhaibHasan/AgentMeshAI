@@ -10,6 +10,7 @@ from agentmeshai.event_log import (
     EventLog,
     INPUT_HASH_KEY,
     RESPONSE_KEY,
+    ReplayDivergenceError,
     ReplayLog,
     ReplayMismatchError,
     UnknownModelError,
@@ -183,6 +184,41 @@ def test_reloading_restores_cost_without_double_counting(tmp_path) -> None:
     assert reloaded.total_cost_usd == pytest.approx(original_total)
 
 
+def test_from_jsonl_restores_recorded_cost_rather_than_recomputing(
+    tmp_path,
+) -> None:
+    """A recorded cost is trusted as-is, not re-derived from token counts."""
+    path = tmp_path / "run.jsonl"
+    log = EventLog()
+    # A cost that recomputation would never produce: the tokens price at
+    # $30.00, but the recorded figure is deliberately different. If reload
+    # recomputed, the total would come back as 30.00 instead.
+    log.append(
+        llm_call("claude-opus-5", 1_000_000, 1_000_000, **{COST_KEY: 7.77})
+    )
+    assert log.total_cost_usd == pytest.approx(7.77)
+
+    log.to_jsonl(path)
+    reloaded = EventLog.from_jsonl(path)
+
+    assert reloaded.total_cost_usd == pytest.approx(7.77)
+    assert reloaded.cost_tracker.call_count == 1
+
+
+def test_reloading_twice_does_not_compound_costs(tmp_path) -> None:
+    path = tmp_path / "run.jsonl"
+    log = EventLog()
+    log.append(llm_call("claude-opus-5", 1_000_000, 1_000_000))
+    log.to_jsonl(path)
+
+    once = EventLog.from_jsonl(path)
+    once.to_jsonl(path)
+    twice = EventLog.from_jsonl(path)
+
+    assert twice.total_cost_usd == pytest.approx(log.total_cost_usd)
+    assert len(twice) == len(log)
+
+
 def test_from_jsonl_does_not_write_back_to_the_source(tmp_path) -> None:
     path = tmp_path / "run.jsonl"
     log = EventLog()
@@ -190,6 +226,9 @@ def test_from_jsonl_does_not_write_back_to_the_source(tmp_path) -> None:
     log.to_jsonl(path)
 
     reloaded = EventLog.from_jsonl(path)
+    # The loaded log holds no file handle or path at all.
+    assert reloaded.path is None
+
     reloaded.append(make_event(step=1))
 
     assert len(path.read_text(encoding="utf-8").strip().splitlines()) == 1
@@ -320,11 +359,11 @@ def test_has_recorded_response_reports_membership(tmp_path) -> None:
     assert not replay.has_recorded_response(EventType.LLM_CALL, "nope")
 
 
-def test_replay_serves_repeated_calls_in_recorded_order(tmp_path) -> None:
-    path = tmp_path / "run.jsonl"
+def record_repeated_key(path, run_id: str = "run-a") -> str:
+    """Record a run that makes the same call twice; return its input hash."""
     input_hash = hash_input({"prompt": "same question"})
 
-    log = EventLog()
+    log = EventLog(run_id=run_id)
     for answer in ("first", "second"):
         log.append(
             Event(
@@ -334,12 +373,141 @@ def test_replay_serves_repeated_calls_in_recorded_order(tmp_path) -> None:
             )
         )
     log.to_jsonl(path)
+    return input_hash
+
+
+def test_replay_serves_repeated_calls_in_recorded_order(tmp_path) -> None:
+    path = tmp_path / "run.jsonl"
+    input_hash = record_repeated_key(path)
 
     replay = ReplayLog(path)
     assert replay.get_recorded_response(EventType.TOOL_CALL, input_hash) == "first"
     assert replay.get_recorded_response(EventType.TOOL_CALL, input_hash) == "second"
-    # Exhausted: the last recorded response repeats.
+
+    replay.reset_cursors()
+    assert replay.get_recorded_response(EventType.TOOL_CALL, input_hash) == "first"
+
+
+def test_replay_raises_divergence_when_recorded_responses_are_exhausted(
+    tmp_path,
+) -> None:
+    path = tmp_path / "run.jsonl"
+    input_hash = record_repeated_key(path)
+
+    replay = ReplayLog(path)
+    replay.get_recorded_response(EventType.TOOL_CALL, input_hash)
+    replay.get_recorded_response(EventType.TOOL_CALL, input_hash)
+
+    with pytest.raises(ReplayDivergenceError) as excinfo:
+        replay.get_recorded_response(EventType.TOOL_CALL, input_hash)
+
+    error = excinfo.value
+    assert error.run_id == "run-a"
+    assert error.seq == 1  # last recorded event for this key
+    assert error.event_type is EventType.TOOL_CALL
+    assert error.input_hash == input_hash
+    assert error.recorded_count == 2
+    assert error.requested_count == 3
+    assert "TOOL_CALL" in str(error)
+    assert input_hash in str(error)
+
+
+def test_replay_divergence_counts_keep_climbing_across_attempts(
+    tmp_path,
+) -> None:
+    path = tmp_path / "run.jsonl"
+    input_hash = record_repeated_key(path)
+
+    replay = ReplayLog(path)
+    for _ in range(2):
+        replay.get_recorded_response(EventType.TOOL_CALL, input_hash)
+
+    requested = []
+    for _ in range(2):
+        with pytest.raises(ReplayDivergenceError) as excinfo:
+            replay.get_recorded_response(EventType.TOOL_CALL, input_hash)
+        requested.append(excinfo.value.requested_count)
+
+    assert requested == [3, 4]
+
+
+def test_replay_repeat_last_returns_the_last_recorded_response(tmp_path) -> None:
+    path = tmp_path / "run.jsonl"
+    input_hash = record_repeated_key(path)
+
+    replay = ReplayLog(path, on_exhaustion="repeat_last")
+    assert replay.get_recorded_response(EventType.TOOL_CALL, input_hash) == "first"
     assert replay.get_recorded_response(EventType.TOOL_CALL, input_hash) == "second"
+    # Exhausted, but the forgiving policy was explicitly opted into.
+    assert replay.get_recorded_response(EventType.TOOL_CALL, input_hash) == "second"
+    assert replay.get_recorded_response(EventType.TOOL_CALL, input_hash) == "second"
+
+
+@pytest.mark.parametrize("on_exhaustion", ["raise", "repeat_last"])
+def test_replay_of_exact_call_counts_never_diverges(
+    tmp_path, on_exhaustion: str
+) -> None:
+    path = tmp_path / "run.jsonl"
+    input_hash = record_repeated_key(path)
+
+    replay = ReplayLog(path, on_exhaustion=on_exhaustion)
+    # Exactly as many requests as there were recorded calls.
+    assert [
+        replay.get_recorded_response(EventType.TOOL_CALL, input_hash)
+        for _ in range(2)
+    ] == ["first", "second"]
+
+
+@pytest.mark.parametrize("on_exhaustion", ["raise", "repeat_last"])
+def test_replay_of_a_full_recording_never_diverges(
+    tmp_path, on_exhaustion: str
+) -> None:
+    path = tmp_path / "run.jsonl"
+    first, second = record_run(path)
+
+    replay = ReplayLog(path, on_exhaustion=on_exhaustion)
+    assert replay.get_recorded_response(EventType.LLM_CALL, first) == (
+        "the first answer"
+    )
+    assert replay.get_recorded_response(EventType.LLM_CALL, second) == (
+        "the second answer"
+    )
+
+
+def test_replay_defaults_to_raising_on_exhaustion(tmp_path) -> None:
+    path = tmp_path / "run.jsonl"
+    record_repeated_key(path)
+
+    assert ReplayLog(path).on_exhaustion == "raise"
+
+
+def test_replay_rejects_an_unknown_exhaustion_policy(tmp_path) -> None:
+    path = tmp_path / "run.jsonl"
+    record_repeated_key(path)
+
+    with pytest.raises(ValueError, match="on_exhaustion"):
+        ReplayLog(path, on_exhaustion="ignore")
+
+
+def test_replay_from_jsonl_passes_through_the_exhaustion_policy(tmp_path) -> None:
+    path = tmp_path / "run.jsonl"
+    input_hash = record_repeated_key(path)
+
+    replay = ReplayLog.from_jsonl(path, on_exhaustion="repeat_last")
+    assert replay.on_exhaustion == "repeat_last"
+    for _ in range(3):
+        replay.get_recorded_response(EventType.TOOL_CALL, input_hash)
+
+
+def test_reset_cursors_clears_a_divergence(tmp_path) -> None:
+    path = tmp_path / "run.jsonl"
+    input_hash = record_repeated_key(path)
+
+    replay = ReplayLog(path)
+    for _ in range(2):
+        replay.get_recorded_response(EventType.TOOL_CALL, input_hash)
+    with pytest.raises(ReplayDivergenceError):
+        replay.get_recorded_response(EventType.TOOL_CALL, input_hash)
 
     replay.reset_cursors()
     assert replay.get_recorded_response(EventType.TOOL_CALL, input_hash) == "first"
@@ -372,6 +540,11 @@ def test_replay_does_not_write_back_to_the_recording(tmp_path) -> None:
     before = path.read_text(encoding="utf-8")
 
     replay = ReplayLog(path)
+    # The recording is read once and then let go of — the log is not bound
+    # to it, so no append can ever land back in the source file.
+    assert replay.path is None
+    assert replay.source_path == path
+
     replay.append(make_event(step="new"))
 
     assert path.read_text(encoding="utf-8") == before

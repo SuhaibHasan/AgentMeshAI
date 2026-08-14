@@ -27,7 +27,7 @@ import json
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterator, Optional, Union
+from typing import Any, Iterator, NamedTuple, Optional, Union
 
 from .models import Event, EventType
 
@@ -38,6 +38,7 @@ __all__ = [
     "EventLog",
     "INPUT_HASH_KEY",
     "RESPONSE_KEY",
+    "ReplayDivergenceError",
     "ReplayLog",
     "ReplayMismatchError",
     "UnknownModelError",
@@ -540,18 +541,89 @@ class ReplayMismatchError(Exception):
     """
 
 
+class ReplayDivergenceError(Exception):
+    """Raised when replay repeats a recorded call more often than recorded.
+
+    The inputs still match a recorded call, but the code being replayed has
+    now made that call more times than the original run did — an extra loop
+    iteration, a retry that did not happen before, a changed control flow.
+    That is a real behavioral divergence between the recording and the
+    current code, and it surfaces here, at the exact step where the two stop
+    agreeing, rather than being papered over with a stale response that
+    fails confusingly several steps later.
+
+    Attributes:
+        run_id: Run the exhausted recording belongs to, if it carried one.
+        seq: Sequence number of the last recorded event for this key — the
+            point in the recording the replay ran past.
+        event_type: Kind of call that diverged.
+        input_hash: Hash of the diverging call's inputs.
+        recorded_count: How many responses the recording holds for this key.
+        requested_count: How many times replay has now asked for this key,
+            including the request that raised.
+    """
+
+    def __init__(
+        self,
+        *,
+        run_id: Optional[str],
+        seq: Optional[int],
+        event_type: EventType,
+        input_hash: str,
+        recorded_count: int,
+        requested_count: int,
+        source_path: Optional[Path] = None,
+    ) -> None:
+        self.run_id = run_id
+        self.seq = seq
+        self.event_type = event_type
+        self.input_hash = input_hash
+        self.recorded_count = recorded_count
+        self.requested_count = requested_count
+        self.source_path = source_path
+
+        location = f"run {run_id!r}" if run_id is not None else "the recording"
+        super().__init__(
+            f"Replay diverged from {location} at recorded event seq={seq}: "
+            f"{event_type.value} with input hash {input_hash!r} was recorded "
+            f"{recorded_count} time(s) but replay has now requested it "
+            f"{requested_count} time(s). The code being replayed makes this "
+            f"call more often than the recorded run did."
+            + (f" Recording: {source_path}." if source_path is not None else "")
+        )
+
+
+class _RecordedCall(NamedTuple):
+    """One recorded response, with where in the recording it came from."""
+
+    response: Any
+    seq: Optional[int]
+    run_id: Optional[str]
+
+
 class ReplayLog(EventLog):
     """An event log loaded from a recording, used to short-circuit real calls.
 
     During replay an agent hashes the inputs it is about to send and asks
     the replay log for the recorded response instead of issuing the call.
     Because a run may legitimately repeat an identical call, responses for a
-    given key are handed back in recorded order; once they are exhausted the
-    last one repeats. Call :meth:`reset_cursors` to replay from the top.
+    given key are handed back in recorded order.
+
+    Asking for a key more times than it was recorded means the current code
+    no longer matches the recorded run, so by default that raises
+    :class:`ReplayDivergenceError` at the exact diverging step. Passing
+    ``on_exhaustion="repeat_last"`` restores the older, forgiving behavior of
+    repeating the final recorded response — available, but never the silent
+    default. Call :meth:`reset_cursors` to replay from the top.
 
     Attributes:
         source_path: The JSONL recording this log was loaded from.
+        on_exhaustion: What to do when a key's recorded responses run out —
+            ``"raise"`` (default) or ``"repeat_last"``.
     """
+
+    #: Accepted values for the ``on_exhaustion`` policy.
+    ON_EXHAUSTION_POLICIES = ("raise", "repeat_last")
 
     def __init__(
         self,
@@ -560,6 +632,7 @@ class ReplayLog(EventLog):
         path: Optional[PathLike] = None,
         run_id: Optional[str] = None,
         cost_tracker: Optional[CostTracker] = None,
+        on_exhaustion: str = "raise",
     ) -> None:
         """Load a recording and build its replay index.
 
@@ -569,10 +642,23 @@ class ReplayLog(EventLog):
                 as ``None`` so replay never writes back over a recording.
             run_id: Run id for this log.
             cost_tracker: Tracker for this log.
+            on_exhaustion: Behavior when a key's recorded responses are
+                exhausted. ``"raise"`` (default) reports the divergence;
+                ``"repeat_last"`` returns the final recorded response.
+
+        Raises:
+            ValueError: If ``on_exhaustion`` is not a recognized policy.
         """
+        if on_exhaustion not in self.ON_EXHAUSTION_POLICIES:
+            raise ValueError(
+                f"on_exhaustion must be one of "
+                f"{list(self.ON_EXHAUSTION_POLICIES)}, got {on_exhaustion!r}."
+            )
+
         super().__init__(path=None, run_id=run_id, cost_tracker=cost_tracker)
         self.source_path = Path(source_path)
-        self._index: dict[tuple[EventType, str], list[Any]] = {}
+        self.on_exhaustion = on_exhaustion
+        self._index: dict[tuple[EventType, str], list[_RecordedCall]] = {}
         self._cursors: dict[tuple[EventType, str], int] = {}
 
         for event in _read_jsonl(self.source_path):
@@ -590,6 +676,7 @@ class ReplayLog(EventLog):
         *,
         run_id: Optional[str] = None,
         cost_tracker: Optional[CostTracker] = None,
+        on_exhaustion: str = "raise",
     ) -> "ReplayLog":
         """Load a replay log from a JSONL recording.
 
@@ -597,11 +684,17 @@ class ReplayLog(EventLog):
             path: JSONL recording to replay.
             run_id: Run id for this log.
             cost_tracker: Tracker for this log.
+            on_exhaustion: Exhaustion policy, see :meth:`__init__`.
 
         Returns:
             A :class:`ReplayLog` over the recording.
         """
-        return cls(path, run_id=run_id, cost_tracker=cost_tracker)
+        return cls(
+            path,
+            run_id=run_id,
+            cost_tracker=cost_tracker,
+            on_exhaustion=on_exhaustion,
+        )
 
     def _build_index(self) -> None:
         """Group recorded responses by ``(event type, input hash)``."""
@@ -612,7 +705,13 @@ class ReplayLog(EventLog):
             if input_hash is None:
                 continue
             key = (event.type, input_hash)
-            self._index.setdefault(key, []).append(_response_of(event.payload))
+            self._index.setdefault(key, []).append(
+                _RecordedCall(
+                    response=_response_of(event.payload),
+                    seq=event.seq,
+                    run_id=event.run_id,
+                )
+            )
 
     @staticmethod
     def _coerce(event_type: Union[EventType, str]) -> EventType:
@@ -653,8 +752,11 @@ class ReplayLog(EventLog):
             key. Repeated identical calls are served in recorded order.
 
         Raises:
-            ReplayMismatchError: If nothing was recorded for this key, which
-                means the replay has diverged from the recording.
+            ReplayMismatchError: If nothing was recorded for this key — the
+                replay issued a call the recorded run never made.
+            ReplayDivergenceError: If this key's recorded responses are
+                exhausted — the replay makes this call more often than the
+                recorded run did. Suppressed by ``on_exhaustion``.
         """
         resolved = self._coerce(event_type)
         key = (resolved, input_hash)
@@ -674,12 +776,28 @@ class ReplayLog(EventLog):
             )
 
         cursor = self._cursors.get(key, 0)
+        # Count this request either way, so requested_count stays accurate
+        # across repeated requests under both exhaustion policies.
+        self._cursors[key] = cursor + 1
+
         if cursor < len(responses):
-            self._cursors[key] = cursor + 1
-            return responses[cursor]
-        # Exhausted: the run repeated a call more often than it was
-        # recorded, so replay the final recorded response for that key.
-        return responses[-1]
+            return responses[cursor].response
+
+        # Exhausted: the replayed code makes this call more often than the
+        # recorded run did.
+        if self.on_exhaustion == "repeat_last":
+            return responses[-1].response
+
+        last = responses[-1]
+        raise ReplayDivergenceError(
+            run_id=last.run_id,
+            seq=last.seq,
+            event_type=resolved,
+            input_hash=input_hash,
+            recorded_count=len(responses),
+            requested_count=cursor + 1,
+            source_path=self.source_path,
+        )
 
     def reset_cursors(self) -> None:
         """Rewind every replay cursor so the recording can be replayed again."""
