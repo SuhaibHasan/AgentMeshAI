@@ -81,6 +81,10 @@ class Event:
         parent_event_id: Optional id of the event that caused this one,
             used to reconstruct causal chains (e.g. a TOOL_RESULT's
             parent is the TOOL_CALL that produced it).
+        run_id: Id of the run this event belongs to. Stamped by the
+            event log on append when the log is bound to a run.
+        seq: Monotonic sequence number within the event log, assigned on
+            append. Defines the canonical ordering used for replay.
     """
 
     type: EventType
@@ -89,6 +93,8 @@ class Event:
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
     timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     parent_event_id: Optional[str] = None
+    run_id: Optional[str] = None
+    seq: Optional[int] = None
 
 
 @dataclass

@@ -27,9 +27,38 @@ plus the Python standard library. No other agent framework is pulled in.
 
 ## Status
 
-This is early scaffolding: core data models are defined, but agent,
-orchestrator, registry, event log, and guardrail logic are not yet
-implemented.
+Early days. The core data models and the event log — append-only recording,
+JSONL persistence, deterministic replay, and cost tracking — are implemented.
+The agent, orchestrator, registry, and guardrail modules are still stubs.
+
+The recording convention behind replay is deliberately small: an event's
+payload carries the hash of its inputs under `input_hash` and the value the
+call returned under `response`. During replay, `ReplayLog` serves those
+recorded responses back keyed by `(event type, input hash)`, so a past run
+reproduces without issuing a single real call — and a call that doesn't match
+the recording raises rather than silently falling through to the network.
+
+```python
+from agentmeshai.event_log import EventLog, ReplayLog, hash_input
+from agentmeshai.models import Event, EventType
+
+log = EventLog("runs/run-a.jsonl", run_id="run-a")
+log.append(Event(
+    type=EventType.LLM_CALL,
+    agent_name="researcher",
+    payload={
+        "model": "claude-opus-5",
+        "input_tokens": 1200,
+        "output_tokens": 350,
+        "input_hash": hash_input({"model": "claude-opus-5", "prompt": prompt}),
+        "response": answer,
+    },
+))
+log.total_cost_usd  # priced automatically from the token counts
+
+replay = ReplayLog("runs/run-a.jsonl")
+replay.get_recorded_response(EventType.LLM_CALL, some_hash)  # -> answer
+```
 
 ## Project layout
 
