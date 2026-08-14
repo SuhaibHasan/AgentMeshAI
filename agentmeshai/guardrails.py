@@ -210,6 +210,8 @@ class PermissionDeniedError(GuardrailError):
         allowed_tools: The allowlist in force, or ``None`` if unrestricted.
     """
 
+    event_type = EventType.PERMISSION_DENIED
+
     def __init__(
         self, tool_name: str, allowed_tools: Optional[list[str]]
     ) -> None:

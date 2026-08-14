@@ -1,0 +1,859 @@
+"""Tests for the agent loop, using a mocked Anthropic client.
+
+No test here touches the network: every model response is canned, and the
+fake client asserts if the loop asks for more responses than were provided.
+"""
+
+import json
+from typing import Any, Optional
+
+import pytest
+
+from agentmeshai.agent import Agent
+from agentmeshai.event_log import (
+    EventLog,
+    ReplayDivergenceError,
+    ReplayMismatchError,
+)
+from agentmeshai.guardrails import BudgetGuard, BudgetExceededError
+from agentmeshai.models import AgentConfig, EventType, RunStatus, ToolSchema
+from agentmeshai.registry import ToolRegistry
+
+
+# ---------------------------------------------------------------------------
+# Fake Anthropic client
+# ---------------------------------------------------------------------------
+
+
+class FakeBlock:
+    """A content block shaped like the SDK's."""
+
+    def __init__(self, **fields: Any) -> None:
+        self.__dict__.update(fields)
+
+
+def text_block(text: str) -> FakeBlock:
+    return FakeBlock(type="text", text=text)
+
+
+def tool_use_block(tool_id: str, name: str, params: dict) -> FakeBlock:
+    return FakeBlock(type="tool_use", id=tool_id, name=name, input=params)
+
+
+class FakeUsage:
+    def __init__(self, input_tokens: int, output_tokens: int) -> None:
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+
+
+class FakeResponse:
+    """A Messages API response shaped like the SDK's."""
+
+    def __init__(
+        self,
+        content: list,
+        stop_reason: str,
+        *,
+        model: str = "claude-opus-5",
+        input_tokens: int = 1_000,
+        output_tokens: int = 100,
+    ) -> None:
+        self.content = content
+        self.stop_reason = stop_reason
+        self.model = model
+        self.usage = FakeUsage(input_tokens, output_tokens)
+
+
+class FakeMessages:
+    def __init__(self, responses: list) -> None:
+        self._responses = list(responses)
+        self.calls: list[dict] = []
+
+    def create(self, **kwargs: Any) -> FakeResponse:
+        self.calls.append(kwargs)
+        if not self._responses:
+            raise AssertionError(
+                "The agent made more model calls than the test canned."
+            )
+        return self._responses.pop(0)
+
+
+class FakeClient:
+    """Stands in for `anthropic.Anthropic()`."""
+
+    def __init__(self, responses: list) -> None:
+        self.messages = FakeMessages(responses)
+
+
+class ManualClock:
+    """A clock the test advances by hand."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+
+def make_config(
+    *,
+    max_steps: int = 10,
+    max_cost_usd: Optional[float] = None,
+    max_wall_clock_seconds: Optional[float] = None,
+    requires_approval_for: Optional[list[str]] = None,
+) -> AgentConfig:
+    return AgentConfig(
+        name="researcher",
+        model="claude-opus-5",
+        system_prompt="You are a diligent researcher.",
+        max_steps=max_steps,
+        max_cost_usd=max_cost_usd,
+        max_wall_clock_seconds=max_wall_clock_seconds,
+        requires_approval_for=requires_approval_for or [],
+    )
+
+
+def make_registry(calls: Optional[list] = None) -> ToolRegistry:
+    """A registry with a search tool and a gated send_email tool."""
+    registry = ToolRegistry()
+
+    def search_web(query: str) -> dict:
+        if calls is not None:
+            calls.append(("search_web", query))
+        return {"query": query, "hits": ["result one"]}
+
+    def send_email(to: str) -> str:
+        if calls is not None:
+            calls.append(("send_email", to))
+        raise AssertionError("gated tool must never execute")
+
+    def delete_file(path: str) -> str:
+        if calls is not None:
+            calls.append(("delete_file", path))
+        return f"deleted {path}"
+
+    registry.register(
+        ToolSchema(
+            name="search_web",
+            description="Search the web.",
+            params={"query": {"type": "string"}},
+            required=["query"],
+        ),
+        search_web,
+    )
+    registry.register(
+        ToolSchema(
+            name="send_email",
+            description="Send an email.",
+            params={"to": {"type": "string"}},
+            required=["to"],
+        ),
+        send_email,
+    )
+    registry.register(
+        ToolSchema(
+            name="delete_file",
+            description="Delete a file.",
+            params={"path": {"type": "string"}},
+            required=["path"],
+        ),
+        delete_file,
+    )
+    return registry
+
+
+def event_types(state) -> list[EventType]:
+    return [event.type for event in state.events]
+
+
+# ---------------------------------------------------------------------------
+# Simple completion
+# ---------------------------------------------------------------------------
+
+
+def test_simple_completion() -> None:
+    client = FakeClient([FakeResponse([text_block("The answer is 42.")], "end_turn")])
+    agent = Agent(make_config(), make_registry(), client=client)
+
+    state = agent.run("What is the answer?")
+
+    assert state.status is RunStatus.COMPLETE
+    assert state.final_answer == "The answer is 42."
+    assert state.goal == "What is the answer?"
+    assert event_types(state) == [
+        EventType.AGENT_START,
+        EventType.LLM_CALL,  # request
+        EventType.LLM_CALL,  # response
+        EventType.AGENT_COMPLETE,
+    ]
+
+
+def test_run_id_is_used_and_stamped_on_events() -> None:
+    client = FakeClient([FakeResponse([text_block("done")], "end_turn")])
+    agent = Agent(make_config(), make_registry(), client=client)
+
+    state = agent.run("goal", run_id="run-a")
+
+    assert state.run_id == "run-a"
+    assert {event.run_id for event in state.events} == {"run-a"}
+
+
+def test_completion_prices_the_llm_call() -> None:
+    client = FakeClient(
+        [
+            FakeResponse(
+                [text_block("done")],
+                "end_turn",
+                input_tokens=1_000_000,
+                output_tokens=1_000_000,
+            )
+        ]
+    )
+    agent = Agent(make_config(), make_registry(), client=client)
+
+    state = agent.run("goal")
+
+    # Opus 5: $5/1M in + $25/1M out.
+    assert state.total_cost_usd == pytest.approx(30.00)
+
+
+def test_request_carries_the_registry_tools_and_system_prompt() -> None:
+    client = FakeClient([FakeResponse([text_block("done")], "end_turn")])
+    agent = Agent(make_config(), make_registry(), client=client)
+
+    agent.run("goal")
+
+    request = client.messages.calls[0]
+    assert request["model"] == "claude-opus-5"
+    assert request["system"] == "You are a diligent researcher."
+    assert [tool["name"] for tool in request["tools"]] == [
+        "search_web",
+        "send_email",
+        "delete_file",
+    ]
+    assert request["messages"] == [{"role": "user", "content": "goal"}]
+
+
+def test_tool_call_round_trip() -> None:
+    calls: list = []
+    client = FakeClient(
+        [
+            FakeResponse(
+                [tool_use_block("tu_1", "search_web", {"query": "agents"})],
+                "tool_use",
+            ),
+            FakeResponse([text_block("Found it.")], "end_turn"),
+        ]
+    )
+    agent = Agent(make_config(), make_registry(calls), client=client)
+
+    state = agent.run("find agents")
+
+    assert state.status is RunStatus.COMPLETE
+    assert state.final_answer == "Found it."
+    assert calls == [("search_web", "agents")]
+    assert event_types(state) == [
+        EventType.AGENT_START,
+        EventType.LLM_CALL,
+        EventType.LLM_CALL,
+        EventType.TOOL_CALL,
+        EventType.TOOL_RESULT,
+        EventType.LLM_CALL,
+        EventType.LLM_CALL,
+        EventType.AGENT_COMPLETE,
+    ]
+
+    # The tool result was fed back into the conversation.
+    followup = client.messages.calls[1]["messages"]
+    assert followup[1]["role"] == "assistant"
+    assert followup[2]["role"] == "user"
+    assert followup[2]["content"][0]["type"] == "tool_result"
+    assert followup[2]["content"][0]["tool_use_id"] == "tu_1"
+    assert followup[2]["content"][0]["is_error"] is False
+
+
+def test_tool_results_are_cached_within_a_run() -> None:
+    calls: list = []
+    client = FakeClient(
+        [
+            FakeResponse(
+                [tool_use_block("tu_1", "search_web", {"query": "agents"})],
+                "tool_use",
+            ),
+            FakeResponse(
+                [tool_use_block("tu_2", "search_web", {"query": "agents"})],
+                "tool_use",
+            ),
+            FakeResponse([text_block("Done.")], "end_turn"),
+        ]
+    )
+    agent = Agent(make_config(), make_registry(calls), client=client)
+
+    state = agent.run("goal")
+
+    assert state.status is RunStatus.COMPLETE
+    # Two logical tool calls, one real execution.
+    assert calls == [("search_web", "agents")]
+    assert event_types(state).count(EventType.TOOL_RESULT) == 2
+
+
+def test_failing_tool_is_reported_back_to_the_model_not_raised() -> None:
+    registry = ToolRegistry()
+    registry.register(
+        ToolSchema(
+            name="broken",
+            description="Always fails.",
+            params={},
+            required=[],
+        ),
+        lambda: (_ for _ in ()).throw(RuntimeError("upstream is down")),
+    )
+    client = FakeClient(
+        [
+            FakeResponse([tool_use_block("tu_1", "broken", {})], "tool_use"),
+            FakeResponse([text_block("Recovered.")], "end_turn"),
+        ]
+    )
+    agent = Agent(make_config(), registry, client=client, sleep_fn=lambda _: None)
+
+    state = agent.run("goal")
+
+    assert state.status is RunStatus.COMPLETE
+    tool_result = client.messages.calls[1]["messages"][2]["content"][0]
+    assert tool_result["is_error"] is True
+    assert "RuntimeError" in tool_result["content"]
+
+
+# ---------------------------------------------------------------------------
+# Budget enforcement
+# ---------------------------------------------------------------------------
+
+
+def test_step_limit_hit_mid_run() -> None:
+    client = FakeClient(
+        [
+            FakeResponse(
+                [tool_use_block("tu_1", "search_web", {"query": "a"})],
+                "tool_use",
+            ),
+            FakeResponse(
+                [tool_use_block("tu_2", "search_web", {"query": "b"})],
+                "tool_use",
+            ),
+        ]
+    )
+    agent = Agent(make_config(max_steps=2), make_registry(), client=client)
+
+    state = agent.run("goal")
+
+    assert state.status is RunStatus.BUDGET_EXCEEDED
+    assert state.final_answer is None
+    assert event_types(state)[-1] is EventType.BUDGET_EXCEEDED
+
+
+def test_budget_event_matches_what_the_guard_produced() -> None:
+    """The logged event is the guard's own payload, not a re-encoding."""
+    client = FakeClient(
+        [
+            FakeResponse(
+                [tool_use_block("tu_1", "search_web", {"query": "a"})],
+                "tool_use",
+            ),
+        ]
+    )
+    agent = Agent(make_config(max_steps=1), make_registry(), client=client)
+
+    state = agent.run("goal")
+    breach = state.events[-1]
+
+    # Reproduce the breach independently and compare payloads.
+    with pytest.raises(BudgetExceededError) as excinfo:
+        BudgetGuard(max_cost_usd=None, max_steps=1).check(
+            breach.payload["current_cost_usd"],
+            breach.payload["current_steps"],
+            breach.payload["elapsed_seconds"],
+        )
+    expected = excinfo.value
+
+    assert breach.type is expected.event_type is EventType.BUDGET_EXCEEDED
+    assert breach.payload == expected.to_payload()
+    assert breach.payload["limit"] == "steps"
+    assert breach.payload["limit_value"] == 1
+    assert breach.payload["current_value"] == 1
+
+
+def test_cost_limit_hit_mid_run() -> None:
+    client = FakeClient(
+        [
+            FakeResponse(
+                [tool_use_block("tu_1", "search_web", {"query": "a"})],
+                "tool_use",
+                input_tokens=1_000_000,
+                output_tokens=1_000_000,
+            ),
+            FakeResponse([text_block("never reached")], "end_turn"),
+        ]
+    )
+    # $30 spent on the first call, against a $10 ceiling.
+    agent = Agent(make_config(max_cost_usd=10.0), make_registry(), client=client)
+
+    state = agent.run("goal")
+
+    assert state.status is RunStatus.BUDGET_EXCEEDED
+    assert state.events[-1].payload["limit"] == "cost_usd"
+    assert state.total_cost_usd == pytest.approx(30.00)
+
+
+def test_wall_clock_limit_hit_mid_run() -> None:
+    clock = ManualClock()
+    client = FakeClient(
+        [
+            FakeResponse(
+                [tool_use_block("tu_1", "search_web", {"query": "a"})],
+                "tool_use",
+            ),
+            FakeResponse([text_block("never reached")], "end_turn"),
+        ]
+    )
+    registry = make_registry()
+
+    def slow_search(query: str) -> dict:
+        clock.advance(400.0)
+        return {"query": query}
+
+    registry.register(
+        registry.get_schema("search_web"), slow_search, replace=True
+    )
+    agent = Agent(
+        make_config(max_wall_clock_seconds=300.0),
+        registry,
+        client=client,
+        time_fn=clock,
+    )
+
+    state = agent.run("goal")
+
+    assert state.status is RunStatus.BUDGET_EXCEEDED
+    assert state.events[-1].payload["limit"] == "wall_clock_seconds"
+
+
+def test_budget_breach_does_not_raise_past_run() -> None:
+    client = FakeClient([])
+    agent = Agent(make_config(max_steps=0), make_registry(), client=client)
+
+    state = agent.run("goal")  # must not raise
+
+    assert state.status is RunStatus.BUDGET_EXCEEDED
+    assert client.messages.calls == []  # the guard ran before the model call
+
+
+# ---------------------------------------------------------------------------
+# Permission enforcement
+# ---------------------------------------------------------------------------
+
+
+def test_permission_denied_stops_the_run() -> None:
+    calls: list = []
+    client = FakeClient(
+        [
+            FakeResponse(
+                [tool_use_block("tu_1", "delete_file", {"path": "/etc/passwd"})],
+                "tool_use",
+            ),
+        ]
+    )
+    agent = Agent(
+        make_config(),
+        make_registry(calls),
+        client=client,
+        allowed_tools=["search_web"],
+    )
+
+    state = agent.run("goal")
+
+    assert state.status is RunStatus.FAILED
+    assert calls == []  # the tool never ran
+    assert state.events[-1].type is EventType.PERMISSION_DENIED
+    assert state.events[-1].payload["tool_name"] == "delete_file"
+    assert state.events[-1].payload["allowed_tools"] == ["search_web"]
+
+
+def test_permitted_tool_runs_when_an_allowlist_is_in_force() -> None:
+    calls: list = []
+    client = FakeClient(
+        [
+            FakeResponse(
+                [tool_use_block("tu_1", "search_web", {"query": "a"})],
+                "tool_use",
+            ),
+            FakeResponse([text_block("Done.")], "end_turn"),
+        ]
+    )
+    agent = Agent(
+        make_config(),
+        make_registry(calls),
+        client=client,
+        allowed_tools=["search_web"],
+    )
+
+    state = agent.run("goal")
+
+    assert state.status is RunStatus.COMPLETE
+    assert calls == [("search_web", "a")]
+
+
+# ---------------------------------------------------------------------------
+# Approval gating
+# ---------------------------------------------------------------------------
+
+
+def test_approval_required_tool_pauses_the_run() -> None:
+    calls: list = []
+    client = FakeClient(
+        [
+            FakeResponse(
+                [tool_use_block("tu_1", "send_email", {"to": "a@example.com"})],
+                "tool_use",
+            ),
+        ]
+    )
+    agent = Agent(
+        make_config(requires_approval_for=["send_email"]),
+        make_registry(calls),
+        client=client,
+    )
+
+    state = agent.run("email someone")
+
+    assert state.status is RunStatus.WAITING_APPROVAL
+    assert calls == []  # gated tool never executed
+    assert state.final_answer is None
+
+    approval = state.events[-1]
+    assert approval.type is EventType.APPROVAL_REQUESTED
+    assert approval.payload["tool_name"] == "send_email"
+    assert approval.payload["params"] == {"to": "a@example.com"}
+
+
+def test_approval_stops_the_loop_immediately() -> None:
+    """No further model calls after an approval pause."""
+    client = FakeClient(
+        [
+            FakeResponse(
+                [tool_use_block("tu_1", "send_email", {"to": "a@example.com"})],
+                "tool_use",
+            ),
+        ]
+    )
+    agent = Agent(
+        make_config(requires_approval_for=["send_email"]),
+        make_registry(),
+        client=client,
+    )
+
+    state = agent.run("goal")
+
+    assert state.status is RunStatus.WAITING_APPROVAL
+    assert len(client.messages.calls) == 1
+
+
+def test_ungated_tools_still_run_when_another_is_gated() -> None:
+    calls: list = []
+    client = FakeClient(
+        [
+            FakeResponse(
+                [tool_use_block("tu_1", "search_web", {"query": "a"})],
+                "tool_use",
+            ),
+            FakeResponse([text_block("Done.")], "end_turn"),
+        ]
+    )
+    agent = Agent(
+        make_config(requires_approval_for=["send_email"]),
+        make_registry(calls),
+        client=client,
+    )
+
+    state = agent.run("goal")
+
+    assert state.status is RunStatus.COMPLETE
+    assert calls == [("search_web", "a")]
+
+
+# ---------------------------------------------------------------------------
+# Replay
+# ---------------------------------------------------------------------------
+
+
+def recorded_run(tmp_path, name: str = "run.jsonl"):
+    """Record a two-turn run with a tool call, and return (path, state)."""
+    path = tmp_path / name
+    client = FakeClient(
+        [
+            FakeResponse(
+                [tool_use_block("tu_1", "search_web", {"query": "agents"})],
+                "tool_use",
+            ),
+            FakeResponse([text_block("Found it.")], "end_turn"),
+        ]
+    )
+    agent = Agent(
+        make_config(), make_registry(), client=client, event_log_path=path
+    )
+    state = agent.run("find agents", run_id="run-original")
+    return path, state
+
+
+def test_replay_reproduces_the_original_run(tmp_path) -> None:
+    path, original = recorded_run(tmp_path)
+    calls: list = []
+
+    # No canned responses and no client: a replay that touched the network
+    # would fail loudly here.
+    agent = Agent(make_config(), make_registry(calls), client=FakeClient([]))
+    replayed = agent.run("find agents", run_id="run-replay", replay_from=path)
+
+    assert replayed.status is original.status is RunStatus.COMPLETE
+    assert replayed.final_answer == original.final_answer == "Found it."
+    assert len(replayed.events) == len(original.events)
+    assert event_types(replayed) == event_types(original)
+    assert replayed.total_cost_usd == pytest.approx(original.total_cost_usd)
+    assert calls == []  # no real tool ran either
+
+
+def test_replay_reproduces_event_payloads(tmp_path) -> None:
+    path, original = recorded_run(tmp_path)
+
+    agent = Agent(make_config(), make_registry(), client=FakeClient([]))
+    replayed = agent.run("find agents", replay_from=path)
+
+    for original_event, replayed_event in zip(original.events, replayed.events):
+        assert original_event.type is replayed_event.type
+        if original_event.type is EventType.TOOL_RESULT:
+            assert (
+                original_event.payload["response"]
+                == replayed_event.payload["response"]
+            )
+        if original_event.payload.get("phase") == "response":
+            assert (
+                original_event.payload["input_hash"]
+                == replayed_event.payload["input_hash"]
+            )
+            assert (
+                original_event.payload["response"]
+                == replayed_event.payload["response"]
+            )
+
+
+def test_replay_does_not_append_to_the_recording(tmp_path) -> None:
+    path, _ = recorded_run(tmp_path)
+    before = path.read_text(encoding="utf-8")
+
+    agent = Agent(make_config(), make_registry(), client=FakeClient([]))
+    agent.run("find agents", replay_from=path)
+
+    assert path.read_text(encoding="utf-8") == before
+
+
+def test_replay_of_a_changed_goal_raises_mismatch(tmp_path) -> None:
+    """A different first request was never recorded — that is a mismatch."""
+    path, _ = recorded_run(tmp_path)
+
+    agent = Agent(make_config(), make_registry(), client=FakeClient([]))
+
+    with pytest.raises(ReplayMismatchError):
+        agent.run("a completely different goal", replay_from=path)
+
+
+def test_replay_of_a_changed_system_prompt_raises_mismatch(tmp_path) -> None:
+    """The request hash covers the whole request, prompt included."""
+    path, _ = recorded_run(tmp_path)
+
+    changed = make_config()
+    changed.system_prompt = "You are a different agent."
+    agent = Agent(changed, make_registry(), client=FakeClient([]))
+
+    with pytest.raises(ReplayMismatchError):
+        agent.run("find agents", replay_from=path)
+
+
+# ---------------------------------------------------------------------------
+# Divergence propagation
+# ---------------------------------------------------------------------------
+
+
+def drop_second_tool_result(source, destination) -> None:
+    """Write a recording with the duplicate TOOL_RESULT removed.
+
+    Stands in for a recording made by code that called the tool once where
+    the current code calls it twice.
+    """
+    kept: list[str] = []
+    seen_tool_result = False
+    for line in source.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        event = json.loads(line)
+        if event["type"] == EventType.TOOL_RESULT.value:
+            if seen_tool_result:
+                continue  # drop the second occurrence
+            seen_tool_result = True
+        kept.append(line)
+    destination.write_text("\n".join(kept) + "\n", encoding="utf-8")
+
+
+def test_replay_divergence_propagates_out_of_run(tmp_path) -> None:
+    """An extra call the recording does not hold must surface, not be swallowed.
+
+    The agent's generic error handler would otherwise record this as an
+    AGENT_ERROR and return a FAILED RunState, hiding the real problem.
+    """
+    # Record a run whose single response asks for the same tool twice, so
+    # the recording holds two results under one input hash.
+    path = tmp_path / "run.jsonl"
+    client = FakeClient(
+        [
+            FakeResponse(
+                [
+                    tool_use_block("tu_1", "search_web", {"query": "agents"}),
+                    tool_use_block("tu_2", "search_web", {"query": "agents"}),
+                ],
+                "tool_use",
+            ),
+            FakeResponse([text_block("Found it.")], "end_turn"),
+        ]
+    )
+    agent = Agent(
+        make_config(), make_registry(), client=client, event_log_path=path
+    )
+    original = agent.run("find agents")
+    assert original.status is RunStatus.COMPLETE
+    assert event_types(original).count(EventType.TOOL_RESULT) == 2
+
+    # A recording from code that made that call only once.
+    thinner = tmp_path / "thinner.jsonl"
+    drop_second_tool_result(path, thinner)
+
+    replay_agent = Agent(make_config(), make_registry(), client=FakeClient([]))
+
+    with pytest.raises(ReplayDivergenceError) as excinfo:
+        replay_agent.run("find agents", replay_from=thinner)
+
+    error = excinfo.value
+    assert error.event_type is EventType.TOOL_RESULT
+    assert error.recorded_count == 1
+    assert error.requested_count == 2
+
+
+def test_intact_recording_of_the_same_run_replays_cleanly(tmp_path) -> None:
+    """The divergence above is caused by the thinning, not the duplicate call."""
+    path = tmp_path / "run.jsonl"
+    client = FakeClient(
+        [
+            FakeResponse(
+                [
+                    tool_use_block("tu_1", "search_web", {"query": "agents"}),
+                    tool_use_block("tu_2", "search_web", {"query": "agents"}),
+                ],
+                "tool_use",
+            ),
+            FakeResponse([text_block("Found it.")], "end_turn"),
+        ]
+    )
+    agent = Agent(
+        make_config(), make_registry(), client=client, event_log_path=path
+    )
+    original = agent.run("find agents")
+
+    replay_agent = Agent(make_config(), make_registry(), client=FakeClient([]))
+    replayed = replay_agent.run("find agents", replay_from=path)
+
+    assert replayed.final_answer == original.final_answer
+    assert len(replayed.events) == len(original.events)
+
+
+def test_divergence_is_not_recorded_as_an_agent_error(tmp_path) -> None:
+    """A propagating divergence must not be converted into a FAILED state."""
+    path = tmp_path / "run.jsonl"
+    client = FakeClient(
+        [
+            FakeResponse(
+                [
+                    tool_use_block("tu_1", "search_web", {"query": "agents"}),
+                    tool_use_block("tu_2", "search_web", {"query": "agents"}),
+                ],
+                "tool_use",
+            ),
+            FakeResponse([text_block("Found it.")], "end_turn"),
+        ]
+    )
+    Agent(
+        make_config(), make_registry(), client=client, event_log_path=path
+    ).run("find agents")
+
+    thinner = tmp_path / "thinner.jsonl"
+    drop_second_tool_result(path, thinner)
+
+    replay_agent = Agent(make_config(), make_registry(), client=FakeClient([]))
+    outcome: Any = None
+    try:
+        outcome = replay_agent.run("find agents", replay_from=thinner)
+    except ReplayDivergenceError:
+        outcome = "raised"
+
+    assert outcome == "raised"  # not a FAILED RunState
+
+
+def test_ordinary_exceptions_are_still_recorded_as_agent_errors() -> None:
+    """The narrow replay re-raise must not disable generic error handling."""
+
+    class ExplodingMessages:
+        calls: list = []
+
+        def create(self, **kwargs):
+            raise ValueError("client blew up")
+
+    class ExplodingClient:
+        def __init__(self) -> None:
+            self.messages = ExplodingMessages()
+
+    agent = Agent(make_config(), make_registry(), client=ExplodingClient())
+    state = agent.run("goal")
+
+    assert state.status is RunStatus.FAILED
+    assert state.events[-1].type is EventType.AGENT_ERROR
+    assert "ValueError" in state.events[-1].payload["error"]
+
+
+# ---------------------------------------------------------------------------
+# Recording shape
+# ---------------------------------------------------------------------------
+
+
+def test_run_is_recorded_to_the_event_log_path(tmp_path) -> None:
+    path, state = recorded_run(tmp_path)
+
+    reloaded = EventLog.from_jsonl(path)
+
+    assert len(reloaded) == len(state.events)
+    assert [event.type for event in reloaded.get_events()] == event_types(state)
+
+
+def test_only_the_response_event_is_indexed_for_replay(tmp_path) -> None:
+    """One recorded response per logical call keeps exhaustion counts honest."""
+    path, state = recorded_run(tmp_path)
+
+    llm_events = [e for e in state.events if e.type is EventType.LLM_CALL]
+    hashed = [e for e in llm_events if "input_hash" in e.payload]
+
+    assert len(llm_events) == 4  # two calls, request + response each
+    assert len(hashed) == 2  # only the response events carry the replay key
+    assert all(e.payload["phase"] == "response" for e in hashed)

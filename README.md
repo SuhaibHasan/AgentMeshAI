@@ -35,9 +35,11 @@ Early days. Implemented so far: the core data models; the event log —
 append-only recording, JSONL persistence, deterministic replay, and cost
 tracking; the tool registry — schema/implementation registration, Anthropic
 `tools` rendering, a TTL result cache, and an executor that turns tool
-failures into results instead of exceptions; and the guardrails — hard
-budget ceilings, tool allowlists, and approval gating. The agent and
-orchestrator modules are still stubs.
+failures into results instead of exceptions; the guardrails — hard budget
+ceilings, tool allowlists, and approval gating; and the single-agent loop,
+which ties all of the above together and can replay a recorded run without
+issuing a call. The orchestrator module is still a stub, as is the flow for
+resuming a run that paused for approval.
 
 Guardrail breaches raise structured exceptions rather than bare messages —
 each carries the limit or tool involved and the run state at the breach, and

@@ -11,7 +11,8 @@ from agentmeshai.guardrails import (
     PermissionGuard,
     raise_if_approval_required,
 )
-from agentmeshai.models import EventType, ToolResult
+from agentmeshai.event_log import EventLog
+from agentmeshai.models import Event, EventType, ToolResult
 from agentmeshai.registry import (
     APPROVAL_REQUIRED,
     SafeToolExecutor,
@@ -250,6 +251,108 @@ def test_permission_error_message_names_the_tool() -> None:
 def test_permission_error_is_a_guardrail_error() -> None:
     with pytest.raises(GuardrailError):
         PermissionGuard([]).check("anything")
+
+
+def test_permission_denial_has_its_own_event_type() -> None:
+    """Denials are queryable as a category, not folded into generic errors."""
+    with pytest.raises(PermissionDeniedError) as excinfo:
+        PermissionGuard(["search_web"]).check("delete_file")
+
+    assert excinfo.value.event_type is EventType.PERMISSION_DENIED
+    assert excinfo.value.event_type is not EventType.AGENT_ERROR
+
+
+def test_guardrail_event_types_are_distinct_from_each_other() -> None:
+    event_types = {
+        BudgetExceededError(
+            "steps",
+            1,
+            1,
+            current_cost_usd=0.0,
+            current_steps=1,
+            elapsed_seconds=0.0,
+        ).event_type,
+        PermissionDeniedError("delete_file", []).event_type,
+        ApprovalRequiredError("send_email").event_type,
+    }
+
+    assert event_types == {
+        EventType.BUDGET_EXCEEDED,
+        EventType.PERMISSION_DENIED,
+        EventType.APPROVAL_REQUESTED,
+    }
+
+
+# ---------------------------------------------------------------------------
+# The Event contract agent.py depends on
+# ---------------------------------------------------------------------------
+
+
+def guardrail_errors() -> list[GuardrailError]:
+    """One instance of each guardrail error, raised the way a run raises them."""
+    errors: list[GuardrailError] = []
+
+    try:
+        BudgetGuard(max_cost_usd=1.0).check(2.0, 3, 4.0)
+    except BudgetExceededError as exc:
+        errors.append(exc)
+
+    try:
+        PermissionGuard(["search_web"]).check("delete_file")
+    except PermissionDeniedError as exc:
+        errors.append(exc)
+
+    errors.append(
+        ApprovalRequiredError("send_email", params={"to": "a@example.com"})
+    )
+    return errors
+
+
+@pytest.mark.parametrize(
+    "error", guardrail_errors(), ids=lambda e: type(e).__name__
+)
+def test_to_payload_is_directly_usable_as_an_event_payload(
+    error: GuardrailError,
+) -> None:
+    """Event(type=err.event_type, payload=err.to_payload()) must just work.
+
+    This is the contract agent.py relies on: a guard raises, the agent logs
+    it with no transformation in between.
+    """
+    event = Event(
+        type=error.event_type,
+        agent_name="researcher",
+        payload=error.to_payload(),
+    )
+
+    assert isinstance(event.type, EventType)
+    assert event.type is error.event_type
+    assert event.payload == error.to_payload()
+    assert isinstance(event.payload, dict)
+
+
+@pytest.mark.parametrize(
+    "error", guardrail_errors(), ids=lambda e: type(e).__name__
+)
+def test_guardrail_events_survive_the_event_log_round_trip(
+    error: GuardrailError, tmp_path
+) -> None:
+    """The payload must be JSON-safe, or persistence would fail at runtime."""
+    path = tmp_path / "run.jsonl"
+    log = EventLog(path, run_id="run-a")
+    log.append(
+        Event(
+            type=error.event_type,
+            agent_name="researcher",
+            payload=error.to_payload(),
+        )
+    )
+
+    reloaded = EventLog.from_jsonl(path)
+
+    assert len(reloaded) == 1
+    assert reloaded.get_events()[0].payload == error.to_payload()
+    assert reloaded.get_events()[0].type is error.event_type
 
 
 # ---------------------------------------------------------------------------
