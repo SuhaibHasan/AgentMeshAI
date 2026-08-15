@@ -51,6 +51,12 @@ class FakeUsage:
         self.output_tokens = output_tokens
 
 
+class FakeStopDetails:
+    def __init__(self, category: Optional[str], explanation: Optional[str]) -> None:
+        self.category = category
+        self.explanation = explanation
+
+
 class FakeResponse:
     """A Messages API response shaped like the SDK's."""
 
@@ -62,11 +68,13 @@ class FakeResponse:
         model: str = "claude-opus-5",
         input_tokens: int = 1_000,
         output_tokens: int = 100,
+        stop_details: Optional[FakeStopDetails] = None,
     ) -> None:
         self.content = content
         self.stop_reason = stop_reason
         self.model = model
         self.usage = FakeUsage(input_tokens, output_tokens)
+        self.stop_details = stop_details
 
 
 class FakeMessages:
@@ -1050,3 +1058,103 @@ def test_thinking_only_turn_is_still_a_valid_request() -> None:
 
     assert state.status is RunStatus.COMPLETE
     assert state.final_answer == "Here is my answer."
+
+
+# ---------------------------------------------------------------------------
+# Model refusal
+#
+# A "refusal" stop_reason means the model declined rather than answered.
+# Reporting that as an ordinary COMPLETE (with whatever, possibly empty,
+# text came back) would tell a caller checking .status that the run
+# succeeded when it did not — this is what these tests guard against.
+# ---------------------------------------------------------------------------
+
+
+def test_refusal_is_not_reported_as_complete() -> None:
+    client = FakeClient(
+        [FakeResponse([], "refusal", stop_details=FakeStopDetails("cyber", "policy"))]
+    )
+    agent = Agent(make_config(), make_registry(), client=client)
+
+    state = agent.run("do something risky")
+
+    assert state.status is RunStatus.FAILED
+    assert state.status is not RunStatus.COMPLETE
+    assert state.final_answer is None  # never silently set to ""
+
+
+def test_refusal_is_logged_as_its_own_event_type() -> None:
+    client = FakeClient([FakeResponse([], "refusal")])
+    agent = Agent(make_config(), make_registry(), client=client)
+
+    state = agent.run("goal")
+
+    assert state.events[-1].type is EventType.MODEL_REFUSED
+    assert state.events[-1].type is not EventType.AGENT_COMPLETE
+    assert state.events[-1].type is not EventType.AGENT_ERROR
+
+
+def test_refusal_stop_details_are_captured_when_present() -> None:
+    client = FakeClient(
+        [
+            FakeResponse(
+                [],
+                "refusal",
+                stop_details=FakeStopDetails("cyber", "declined for policy reasons"),
+            )
+        ]
+    )
+    agent = Agent(make_config(), make_registry(), client=client)
+
+    state = agent.run("goal")
+
+    details = state.events[-1].payload["stop_details"]
+    assert details == {"category": "cyber", "explanation": "declined for policy reasons"}
+
+
+def test_refusal_without_stop_details_still_completes_the_run() -> None:
+    """Not every refusal surface sets stop_details — must not crash on None."""
+    client = FakeClient([FakeResponse([], "refusal")])
+    agent = Agent(make_config(), make_registry(), client=client)
+
+    state = agent.run("goal")
+
+    assert state.status is RunStatus.FAILED
+    assert state.events[-1].payload["stop_details"] is None
+
+
+def test_refusal_partway_through_a_tool_call_sequence() -> None:
+    """A refusal after a successful tool call still ends the run, not COMPLETE."""
+    calls: list = []
+    client = FakeClient(
+        [
+            FakeResponse(
+                [tool_use_block("tu_1", "search_web", {"query": "x"})], "tool_use"
+            ),
+            FakeResponse([], "refusal"),
+        ]
+    )
+    agent = Agent(make_config(), make_registry(calls), client=client)
+
+    state = agent.run("goal")
+
+    assert calls == [("search_web", "x")]  # the tool call before the refusal ran
+    assert state.status is RunStatus.FAILED
+    assert state.final_answer is None
+    types = [e.type for e in state.events]
+    assert EventType.TOOL_RESULT in types
+    assert types[-1] is EventType.MODEL_REFUSED
+
+
+def test_refusal_survives_an_event_log_round_trip(tmp_path) -> None:
+    path = tmp_path / "run.jsonl"
+    client = FakeClient(
+        [FakeResponse([], "refusal", stop_details=FakeStopDetails("bio", "no"))]
+    )
+    agent = Agent(make_config(), make_registry(), client=client, event_log_path=path)
+
+    agent.run("goal")
+    reloaded = EventLog.from_jsonl(path)
+
+    refusal = next(e for e in reloaded.get_events() if e.type is EventType.MODEL_REFUSED)
+    assert refusal.payload["stop_details"] == {"category": "bio", "explanation": "no"}

@@ -53,7 +53,9 @@ plus the Python standard library. No other agent framework is pulled in.
   → [`docs/guardrails.md`](docs/guardrails.md)
 - **Agent** — the single-agent loop, replayable, and pausable for human
   sign-off with a resume that rebuilds the conversation from the event log
-  rather than from memory (so a pause survives a process restart).
+  rather than from memory (so a pause survives a process restart). A model
+  refusal ends the run `FAILED` with its own event type, never reported as
+  a successful completion.
   → [`docs/agent.md`](docs/agent.md)
 - **Orchestrator** — a task DAG whose independent nodes run concurrently,
   passing each node's answer into its dependents' goals, recording into one
@@ -73,17 +75,17 @@ pipeline and an approval-gated pipeline with pause/resume — see
 
 Known and deliberate, so you can judge whether this fits:
 
-- **Thinly exercised against the real API.** The suite is 267 tests, but
+- **Thinly exercised against the real API.** The suite is 280 tests, but
   only four of them (`tests/test_integration.py`, opt-in via
   `AGENTMESHAI_INTEGRATION=1`) make real calls. Everything else runs
   against a fake client.
-- **No retries on model calls.** Tool calls retry with backoff; a `429`,
-  a `529`, or a connection error from the Messages API surfaces as a failed
-  run. The SDK's own `max_retries` is your only cushion.
+- **No framework-level retries on model calls.** The SDK itself retries
+  `429`/`5xx`/connection errors twice by default (`max_retries=2`); once
+  those are exhausted the whole run ends `FAILED` with no
+  `SafeToolExecutor`-style retry+backoff layer of its own. Tool calls get
+  that treatment, model calls don't.
 - **No streaming**, so a single call is bounded by the non-streaming
   timeout. Long outputs need `max_tokens` kept modest.
-- **`stop_reason: "refusal"` is not handled specially** — a refusal ends
-  the run as an ordinary completion with the refusal text as the answer.
 - **Approvals are in-memory.** `ApprovalManager` does not survive a restart;
   production wants a database or queue behind it.
 - **Budget ceilings bound new work, not work in flight.** A concurrent wave

@@ -1127,3 +1127,83 @@ def test_resume_does_not_rerun_completed_nodes() -> None:
     # `free` is carried through untouched, not run a second time.
     assert resumed["free"] is paused["free"]
     assert resumed["gated"].status is RunStatus.COMPLETE
+
+
+# ---------------------------------------------------------------------------
+# last_event_log — resuming without having planned ahead
+# ---------------------------------------------------------------------------
+
+
+def test_last_event_log_is_set_when_run_creates_its_own_log() -> None:
+    """run() with no event_log= must still leave a way to get at the log."""
+    orchestrator = Orchestrator()
+    orchestrator.add_task(node("a", "do a"))
+    orchestrator._agent_factory = answering_factory({"a": "A"})
+
+    assert orchestrator.last_event_log is None  # nothing yet
+    orchestrator.run(registry())
+
+    assert orchestrator.last_event_log is not None
+    assert len(orchestrator.last_event_log) > 0
+    assert {e.agent_name for e in orchestrator.last_event_log.get_events()} == {"a"}
+
+
+def test_last_event_log_is_the_caller_supplied_log_when_given_one() -> None:
+    orchestrator = Orchestrator()
+    orchestrator.add_task(node("a", "do a"))
+    orchestrator._agent_factory = answering_factory({"a": "A"})
+
+    log = EventLog(run_id="mine")
+    orchestrator.run(registry(), event_log=log)
+
+    assert orchestrator.last_event_log is log
+
+
+def test_resuming_via_last_event_log_without_having_planned_ahead() -> None:
+    """The scenario the fix exists for: call run() plainly, still resume."""
+    orchestrator = Orchestrator(
+        agent_factory=stateful_factory(
+            {
+                "gated": [
+                    FakeResponse(
+                        [tool_use_block("tu_1", "search_web", {"query": "x"})],
+                        "tool_use",
+                    ),
+                    FakeResponse([text_block("GATED DONE")], "end_turn"),
+                ],
+            },
+            gated=("gated",),
+        )
+    )
+    orchestrator.add_task(node("gated", "needs approval"))
+
+    # No event_log= passed here — the old gotcha.
+    paused = orchestrator.run(registry())
+    assert paused["gated"].status is RunStatus.WAITING_APPROVAL
+
+    resumed = orchestrator.resume(
+        paused,
+        registry(),
+        {"gated": True},
+        event_log=orchestrator.last_event_log,
+    )
+
+    assert resumed["gated"].status is RunStatus.COMPLETE
+    assert resumed["gated"].final_answer == "GATED DONE"
+
+
+def test_last_event_log_is_updated_by_resume_too() -> None:
+    orchestrator = Orchestrator()
+    orchestrator.add_task(node("a", "do a"))
+    orchestrator._agent_factory = answering_factory({"a": "A"})
+
+    first_log = EventLog(run_id="first")
+    orchestrator.run(registry(), event_log=first_log)
+    assert orchestrator.last_event_log is first_log
+
+    second_log = EventLog(run_id="second")
+    orchestrator.add_task(node("a2", "do a2"))
+    orchestrator._agent_factory = answering_factory({"a": "A", "a2": "A2"})
+    orchestrator.resume({}, registry(), {}, event_log=second_log)
+
+    assert orchestrator.last_event_log is second_log

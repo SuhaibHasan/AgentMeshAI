@@ -300,6 +300,25 @@ class Agent:
             response = self._call_model(messages, tools, log, replay, state)
             step += 1
 
+            if response.get("stop_reason") == "refusal":
+                # Distinct from a normal completion: the model declined
+                # rather than answering, so reporting COMPLETE with
+                # whatever (possibly empty) text came back would tell a
+                # caller checking .status the run succeeded when it did
+                # not. No final_answer is set, matching every other
+                # non-completing halt (BUDGET_EXCEEDED, permission denial).
+                self._log(
+                    log,
+                    EventType.MODEL_REFUSED,
+                    {
+                        "steps": step,
+                        "stop_details": response.get("stop_details"),
+                    },
+                    run_id=state.run_id,
+                )
+                state.status = RunStatus.FAILED
+                return
+
             if response.get("stop_reason") != "tool_use":
                 state.final_answer = _text_of(response)
                 self._log(
@@ -901,8 +920,9 @@ def _normalize_response(response: Any) -> dict[str, Any]:
         response: A Messages API response object.
 
     Returns:
-        A JSON-safe dict with ``content``, ``stop_reason``, ``model``, and
-        ``usage``.
+        A JSON-safe dict with ``content``, ``stop_reason``, ``stop_details``
+        (``{"category": ..., "explanation": ...}`` when the model refused,
+        else ``None``), ``model``, and ``usage``.
     """
     content: list[dict[str, Any]] = []
     for block in getattr(response, "content", []) or []:
@@ -932,9 +952,18 @@ def _normalize_response(response: Any) -> dict[str, Any]:
             content.append({"type": "redacted_thinking", "data": block.data})
 
     usage = getattr(response, "usage", None)
+    stop_details = getattr(response, "stop_details", None)
     return {
         "content": content,
         "stop_reason": getattr(response, "stop_reason", None),
+        "stop_details": (
+            {
+                "category": getattr(stop_details, "category", None),
+                "explanation": getattr(stop_details, "explanation", None),
+            }
+            if stop_details is not None
+            else None
+        ),
         "model": getattr(response, "model", None),
         "usage": {
             "input_tokens": getattr(usage, "input_tokens", 0) if usage else 0,

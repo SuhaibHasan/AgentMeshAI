@@ -59,6 +59,7 @@ def test_event_type_members() -> None:
         "APPROVAL_GRANTED",
         "APPROVAL_DENIED",
         "PERMISSION_DENIED",
+        "MODEL_REFUSED",
         "AGENT_START",
         "AGENT_COMPLETE",
         "AGENT_ERROR",

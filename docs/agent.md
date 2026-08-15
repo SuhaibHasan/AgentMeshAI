@@ -112,6 +112,29 @@ across turns — the API requires them echoed back unchanged to the same
 model. This is handled for you; nothing extra to opt into beyond turning
 thinking on in `extra_request_params`.
 
+### Model refusals
+
+If a response's `stop_reason == "refusal"`, the run does **not** complete
+successfully — a refusal is not a normal completion, and reporting it as
+one (with whatever, possibly empty, text came back) would tell a caller
+checking `.status` that the run succeeded when the model actually declined.
+Instead:
+
+```python
+state = agent.run("do something the model declines")
+
+state.status              # RunStatus.FAILED
+state.final_answer        # None — never silently set to "" or partial text
+state.events[-1].type     # EventType.MODEL_REFUSED
+state.events[-1].payload  # {"steps": ..., "stop_details": {"category": ..., "explanation": ...} | None}
+```
+
+`stop_details` (category and explanation, when the API includes them) is
+carried through unchanged; it's `None` when the response didn't set one.
+A tool call that succeeded *before* the refusal still shows up as an
+ordinary `TOOL_RESULT` in the event log — only the turn that refused is
+treated specially.
+
 ## Pausing and resuming
 
 A run that hits a gated tool returns with `status=WAITING_APPROVAL` and the

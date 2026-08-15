@@ -163,6 +163,13 @@ class Orchestrator:
         self._client = client
         self._time_fn = time_fn
 
+        #: The EventLog most recently used by run() or resume(). Set even
+        #: when the caller didn't supply one, so a paused orchestration can
+        #: still be resumed later without having to have planned ahead —
+        #: run() itself returns only the results, not the log, so this is
+        #: the only way to get at it after the fact.
+        self.last_event_log: Optional[EventLog] = None
+
     # -- graph -------------------------------------------------------------
 
     def add_task(self, node: TaskNode) -> "Orchestrator":
@@ -297,7 +304,11 @@ class Orchestrator:
         Args:
             shared_tool_registry: Tools available to every agent.
             run_id: Id for the orchestration as a whole.
-            event_log: Shared log to record into. Created when omitted.
+            event_log: Shared log to record into. Created when omitted —
+                either way, the log actually used is saved as
+                :attr:`last_event_log` before any agent runs, so a paused
+                node can still be resumed even if you didn't plan ahead and
+                keep your own reference.
             replay_from: A recording of a previous orchestration to replay
                 instead of making real calls. Every node serves its model
                 and tool responses from it, so the whole multi-agent run
@@ -319,6 +330,7 @@ class Orchestrator:
         log = event_log if event_log is not None else EventLog(
             path=self.event_log_path, run_id=orchestration_id
         )
+        self.last_event_log = log
         return self._execute(
             shared_tool_registry,
             log,
@@ -359,6 +371,7 @@ class Orchestrator:
             KeyError: If a decision names a node that is not paused.
         """
         self.validate()
+        self.last_event_log = event_log
         notes = resolver_notes or {}
         carried = dict(results)
 

@@ -94,25 +94,37 @@ for node_id, state in results.items():
 # a node whose dependency never completed is simply absent from `results`
 ```
 
-### ⚠️ Keep a handle to the event log if you plan to `resume()`
+### Getting at the log to `resume()` later
 
-`run()` returns only `dict[str, RunState]` — it does **not** return the
-`EventLog` it used if you didn't supply one. If you want the option to
-resume a paused orchestration later, pass your own log explicitly:
+`run()` returns only `dict[str, RunState]` — the `EventLog` it used isn't
+part of that return value. You don't have to plan ahead, though:
+`orchestrator.last_event_log` always holds the log most recently used by
+`run()` or `resume()`, whether you supplied one or not:
+
+```python
+results = orchestrator.run(registry)   # no event_log= passed
+# ... a node paused ...
+resumed = orchestrator.resume(
+    results, registry, {"gated": True},
+    event_log=orchestrator.last_event_log,   # still available
+)
+```
+
+Passing your own log explicitly still works the same way, and updates
+`last_event_log` too — useful when you want a specific `run_id` or a
+`path` for on-disk persistence:
 
 ```python
 from agentmeshai.event_log import EventLog
 
-log = EventLog(run_id="my-run")     # keep this reference
+log = EventLog("runs/orchestration.jsonl", run_id="my-run")
 results = orchestrator.run(registry, event_log=log)
-# ... later: orchestrator.resume(results, registry, {...}, event_log=log)
+assert orchestrator.last_event_log is log
 ```
 
-If you call `run(registry)` with no `event_log=`, the internal log is
-created and discarded when `run()` returns (unless you also set
-`event_log_path`, in which case it's on disk but you'd need to reload and
-reconstruct each node's `RunState` yourself before calling `resume()` — see
-the note at the end of this doc).
+`last_event_log` is per-`Orchestrator` instance and gets overwritten by the
+next `run()`/`resume()` call — grab a local reference (or keep using the
+same `Orchestrator` object) if you need it after that.
 
 ## Approval gating across nodes
 
