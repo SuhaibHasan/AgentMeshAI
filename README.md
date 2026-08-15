@@ -42,18 +42,32 @@ plus the Python standard library. No other agent framework is pulled in.
 
 - **Event log** — append-only recording, JSONL persistence, per-model cost
   tracking, deterministic replay, and divergence detection.
+  → [`docs/event-log.md`](docs/event-log.md)
 - **Tool registry** — schema/implementation registration, Anthropic `tools`
   rendering, a TTL result cache, and an executor that turns tool failures
   into results instead of exceptions.
+  → [`docs/registry.md`](docs/registry.md)
 - **Guardrails** — per-agent and global budget ceilings, tool allowlists,
   and approval gating, all raising structured errors that double as event
   payloads.
+  → [`docs/guardrails.md`](docs/guardrails.md)
 - **Agent** — the single-agent loop, replayable, and pausable for human
   sign-off with a resume that rebuilds the conversation from the event log
   rather than from memory (so a pause survives a process restart).
+  → [`docs/agent.md`](docs/agent.md)
 - **Orchestrator** — a task DAG whose independent nodes run concurrently,
   passing each node's answer into its dependents' goals, recording into one
   shared log that the whole multi-agent run can be replayed and resumed from.
+  → [`docs/orchestrator.md`](docs/orchestrator.md)
+
+## Documentation
+
+Full capability reference, one page per module, with runnable snippets
+verified against the actual code: **[`docs/`](docs/README.md)**.
+
+For complete, working programs rather than snippets — a 3-node research
+pipeline and an approval-gated pipeline with pause/resume — see
+[`examples/`](examples/README.md).
 
 ## Limitations
 
@@ -122,13 +136,14 @@ agentmeshai/
   agentmeshai/
     __init__.py
     models.py        # core dataclasses: ToolSchema, Event, AgentConfig, RunState, ...
-    registry.py       # tool registry
-    agent.py          # single-agent execution
-    orchestrator.py    # multi-agent orchestration
-    event_log.py       # append-only event log / deterministic replay
-    guardrails.py       # approval gates and budget enforcement
+    event_log.py      # append-only event log, cost tracking, deterministic replay
+    registry.py        # tool registry, result cache, safe execution
+    guardrails.py       # budget/permission guards, approval flow
+    agent.py             # single-agent execution loop
+    orchestrator.py       # multi-agent DAG coordination
+  docs/                  # capability reference, one page per module — see docs/README.md
+  examples/               # runnable end-to-end programs — see examples/README.md
   tests/
-    __init__.py
   pyproject.toml
   README.md
   .gitignore
