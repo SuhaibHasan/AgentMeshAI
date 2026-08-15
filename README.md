@@ -1,13 +1,20 @@
 # agentmeshai
 
-A lightweight multi-agent orchestration framework for building systems of
-LLM agents that you can actually trust in production.
+A lightweight multi-agent orchestration framework for LLM agents, built
+around the things that get hard once a run is more than a demo: reproducing
+what happened, stopping a runaway loop, and putting a human in the way of an
+irreversible action.
+
+**Status: early, and not production-hardened.** The design is settled and
+the behavior is well covered by tests, but see [Limitations](#limitations)
+before putting it near real traffic.
 
 ## Why
 
 LangChain, CrewAI, and AutoGen make it easy to get multiple agents talking
-to each other. They make it much harder to answer the questions that
-matter once you're not just demoing:
+to each other. They make it harder to answer the questions that matter once
+you're not just demoing — these four are what this framework is actually
+for:
 
 - **What exactly happened, and can I make it happen again?** Runs are
   built around an append-only event log, so a run can be deterministically
@@ -22,46 +29,55 @@ matter once you're not just demoing:
   bolt on with callbacks. Any tool can be marked as requiring explicit
   human sign-off before it executes.
 - **What stops an agent loop from burning through your budget?** Every
-  agent is configured with hard ceilings on cost, step count, and wall-clock
-  time. Exceeding one halts the run rather than degrading gracefully into a
-  runaway bill.
+  agent has ceilings on cost, step count, and wall-clock time, an
+  orchestration has a global ceiling on top, and a structural iteration cap
+  applies even when every ceiling is unset. Ceilings are checked before each
+  call, so spend is bounded by what is already in flight — a call in
+  progress cannot be un-spent.
 
 agentmeshai keeps its dependency footprint minimal: the `anthropic` SDK
 plus the Python standard library. No other agent framework is pulled in.
 
-## Status
+## What works
 
-Early days. Implemented so far: the core data models; the event log —
-append-only recording, JSONL persistence, deterministic replay, and cost
-tracking; the tool registry — schema/implementation registration, Anthropic
-`tools` rendering, a TTL result cache, and an executor that turns tool
-failures into results instead of exceptions; the guardrails — hard budget
-ceilings, tool allowlists, and approval gating; and the single-agent loop,
-which ties all of the above together, can replay a recorded run without
-issuing a call, and can pause for human sign-off and resume afterwards; and
-the orchestrator — a task DAG whose independent nodes run concurrently,
-passing each node's answer into its dependents' goals.
+- **Event log** — append-only recording, JSONL persistence, per-model cost
+  tracking, deterministic replay, and divergence detection.
+- **Tool registry** — schema/implementation registration, Anthropic `tools`
+  rendering, a TTL result cache, and an executor that turns tool failures
+  into results instead of exceptions.
+- **Guardrails** — per-agent and global budget ceilings, tool allowlists,
+  and approval gating, all raising structured errors that double as event
+  payloads.
+- **Agent** — the single-agent loop, replayable, and pausable for human
+  sign-off with a resume that rebuilds the conversation from the event log
+  rather than from memory (so a pause survives a process restart).
+- **Orchestrator** — a task DAG whose independent nodes run concurrently,
+  passing each node's answer into its dependents' goals, recording into one
+  shared log that the whole multi-agent run can be replayed and resumed from.
 
-Every agent in an orchestrated run records into one shared event log, so
-the whole multi-agent execution is a single ordered, replayable sequence
-rather than a pile of per-agent logs that cannot be reassembled. Events stay
-attributable per node through their run ids, and a global budget ceiling
-applies on top of each agent's own.
+## Limitations
 
-A run that hits a gated tool returns `WAITING_APPROVAL` without executing
-it, and `ApprovalManager` queues the request for a reviewer.
-`Agent.resume(state, approved=...)` continues from there — rebuilding the
-conversation from the event log rather than from memory, so a pause
-survives a process restart. A denial is fed back to the model as a failed
-tool result explaining what happened, so it can route around the refusal
-instead of the run simply dying.
+Known and deliberate, so you can judge whether this fits:
 
-Guardrail breaches raise structured exceptions rather than bare messages —
-each carries the limit or tool involved and the run state at the breach, and
-renders itself as an event payload via `to_payload()`. Approval has exactly
-one definition across the codebase: `registry.requires_approval()` decides
-whether an outcome needs sign-off, and `ApprovalRequiredError` carries the
-`ToolResult` that predicate accepted rather than re-deriving the condition.
+- **Thinly exercised against the real API.** The suite is 267 tests, but
+  only four of them (`tests/test_integration.py`, opt-in via
+  `AGENTMESHAI_INTEGRATION=1`) make real calls. Everything else runs
+  against a fake client.
+- **No retries on model calls.** Tool calls retry with backoff; a `429`,
+  a `529`, or a connection error from the Messages API surfaces as a failed
+  run. The SDK's own `max_retries` is your only cushion.
+- **No streaming**, so a single call is bounded by the non-streaming
+  timeout. Long outputs need `max_tokens` kept modest.
+- **`stop_reason: "refusal"` is not handled specially** — a refusal ends
+  the run as an ordinary completion with the refusal text as the answer.
+- **Approvals are in-memory.** `ApprovalManager` does not survive a restart;
+  production wants a database or queue behind it.
+- **Budget ceilings bound new work, not work in flight.** A concurrent wave
+  can overshoot by up to the cost of the calls already running.
+- **No async.** Concurrency is threads, which is fine for IO-bound agent
+  work but is not `asyncio`.
+- **Cost figures are list-price estimates** from a hardcoded table in
+  `event_log.py`, not billed amounts. Update it as prices change.
 
 The recording convention behind replay is deliberately small: an event's
 payload carries the hash of its inputs under `input_hash` and the value the

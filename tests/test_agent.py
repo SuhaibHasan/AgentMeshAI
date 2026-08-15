@@ -9,7 +9,7 @@ from typing import Any, Optional
 
 import pytest
 
-from agentmeshai.agent import Agent
+from agentmeshai.agent import Agent, DEFAULT_MAX_ITERATIONS
 from agentmeshai.event_log import (
     EventLog,
     ReplayDivergenceError,
@@ -857,3 +857,73 @@ def test_only_the_response_event_is_indexed_for_replay(tmp_path) -> None:
     assert len(llm_events) == 4  # two calls, request + response each
     assert len(hashed) == 2  # only the response events carry the replay key
     assert all(e.payload["phase"] == "response" for e in hashed)
+
+
+# ---------------------------------------------------------------------------
+# Iteration backstop
+# ---------------------------------------------------------------------------
+
+
+class EndlessClient:
+    """A model that never stops asking for tools."""
+
+    def __init__(self) -> None:
+        self.messages = self
+        self.calls: list = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        return FakeResponse(
+            [tool_use_block(f"tu_{len(self.calls)}", "search_web", {"query": "q"})],
+            "tool_use",
+        )
+
+
+def unlimited_config() -> AgentConfig:
+    return AgentConfig(
+        name="researcher",
+        model="claude-opus-5",
+        system_prompt="s",
+        max_steps=None,
+        max_cost_usd=None,
+        max_wall_clock_seconds=None,
+        requires_approval_for=[],
+    )
+
+
+def test_unlimited_budget_still_terminates() -> None:
+    """Every ceiling None must not mean an unbounded loop."""
+    client = EndlessClient()
+    agent = Agent(unlimited_config(), make_registry(), client=client)
+
+    state = agent.run("go forever")
+
+    assert state.status is RunStatus.BUDGET_EXCEEDED
+    assert len(client.calls) == DEFAULT_MAX_ITERATIONS
+    breach = state.events[-1]
+    assert breach.type is EventType.BUDGET_EXCEEDED
+    assert breach.payload["limit"] == "iterations"
+    assert breach.payload["limit_value"] == DEFAULT_MAX_ITERATIONS
+
+
+def test_max_iterations_is_configurable() -> None:
+    client = EndlessClient()
+    agent = Agent(unlimited_config(), make_registry(), client=client, max_iterations=3)
+
+    state = agent.run("go")
+
+    assert len(client.calls) == 3
+    assert state.events[-1].payload["limit"] == "iterations"
+
+
+def test_a_budget_ceiling_still_trips_before_the_backstop() -> None:
+    """The backstop is a floor on safety, not a replacement for budgets."""
+    client = EndlessClient()
+    config = unlimited_config()
+    config.max_steps = 2
+    agent = Agent(config, make_registry(), client=client, max_iterations=50)
+
+    state = agent.run("go")
+
+    assert len(client.calls) == 2
+    assert state.events[-1].payload["limit"] == "steps"

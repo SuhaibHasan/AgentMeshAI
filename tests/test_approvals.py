@@ -601,3 +601,71 @@ def test_pending_params_are_copied_not_aliased() -> None:
     params["to"] = "attacker@example.com"
 
     assert request.params == {"to": "a@example.com"}
+
+
+# ---------------------------------------------------------------------------
+# Regression: a denial must be recoverable from the log
+# ---------------------------------------------------------------------------
+
+
+def test_denial_is_logged_as_a_tool_result() -> None:
+    """Without this event, reconstruction cannot rebuild the denied call."""
+    manager = ApprovalManager()
+    agent, paused = pause_on_email(None, manager)
+    agent.client.messages._responses.append(
+        FakeResponse([text_block("ok")], "end_turn")
+    )
+
+    resumed = agent.resume(paused, approved=False, resolver_note="no")
+    new_events = resumed.events[len(paused.events) :]
+
+    result_event = next(
+        e for e in new_events if e.type is EventType.TOOL_RESULT
+    )
+    assert result_event.payload["tool_use_id"] == "tu_1"
+    assert result_event.payload["response"]["result"] is None
+    assert "denied" in result_event.payload["response"]["error"]
+
+
+def test_deny_then_pause_again_then_resume_keeps_every_tool_result() -> None:
+    """Two gated calls, deny the first: the second pause must still rebuild
+    a conversation where every tool_use has a matching tool_result.
+
+    The Anthropic API rejects a request with an unanswered tool_use, so a
+    lost denial result is a runtime failure, not a cosmetic gap.
+    """
+    manager = ApprovalManager()
+    calls: list = []
+    client = FakeClient(
+        [
+            FakeResponse(
+                [
+                    tool_use_block("tu_1", "send_email", {"to": "a@example.com"}),
+                    tool_use_block("tu_2", "send_email", {"to": "b@example.com"}),
+                ],
+                "tool_use",
+            ),
+            FakeResponse([text_block("Done.")], "end_turn"),
+        ]
+    )
+    agent = gated_agent(client, calls, manager=manager)
+
+    first_pause = agent.run("email both", run_id="run-1")
+    assert first_pause.status is RunStatus.WAITING_APPROVAL
+
+    second_pause = agent.resume(first_pause, approved=False, resolver_note="no")
+    assert second_pause.status is RunStatus.WAITING_APPROVAL
+
+    final = agent.resume(second_pause, approved=True)
+    assert final.status is RunStatus.COMPLETE
+
+    request = agent.client.messages.calls[-1]["messages"]
+    tool_uses = [
+        block["id"] for block in request[1]["content"] if block["type"] == "tool_use"
+    ]
+    tool_results = [block["tool_use_id"] for block in request[2]["content"]]
+
+    assert tool_uses == ["tu_1", "tu_2"]
+    assert tool_results == ["tu_1", "tu_2"]  # the denied one is present
+    assert request[2]["content"][0]["is_error"] is True  # tu_1 was denied
+    assert calls == [("send_email", "b@example.com")]  # only tu_2 ran

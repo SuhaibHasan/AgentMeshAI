@@ -59,11 +59,16 @@ from .registry import (
     requires_approval,
 )
 
-__all__ = ["Agent", "DEFAULT_MAX_TOKENS"]
+__all__ = ["Agent", "DEFAULT_MAX_ITERATIONS", "DEFAULT_MAX_TOKENS"]
 
 #: Output ceiling for a single model call. Comfortably below the threshold
 #: where a non-streaming request risks an HTTP timeout.
 DEFAULT_MAX_TOKENS = 16_000
+
+#: Model calls one run may make before it is stopped regardless of budget.
+#: A config with every ceiling set to ``None`` would otherwise loop forever
+#: against a model that keeps asking for tools.
+DEFAULT_MAX_ITERATIONS = 50
 
 
 class Agent:
@@ -88,6 +93,7 @@ class Agent:
         cache: Optional[ToolCache] = None,
         event_log_path: Optional[PathLike] = None,
         max_tokens: int = DEFAULT_MAX_TOKENS,
+        max_iterations: int = DEFAULT_MAX_ITERATIONS,
         extra_request_params: Optional[dict[str, Any]] = None,
         approval_manager: Optional[ApprovalManager] = None,
         time_fn: Callable[[], float] = time.monotonic,
@@ -107,6 +113,10 @@ class Agent:
             event_log_path: JSONL file to record runs to. Recording is what
                 makes a run replayable later.
             max_tokens: Output ceiling per model call.
+            max_iterations: Hard ceiling on model calls in one run, enforced
+                even when every budget ceiling is ``None``. A backstop
+                against an unbounded loop, not a substitute for a budget —
+                raise it for genuinely long-running agents.
             extra_request_params: Merged into every request — the place to
                 opt into ``thinking``, ``output_config``, and similar,
                 which the framework deliberately does not impose.
@@ -121,6 +131,7 @@ class Agent:
         self.cache = cache if cache is not None else ToolCache()
         self.event_log_path = event_log_path
         self.max_tokens = max_tokens
+        self.max_iterations = max_iterations
         self.extra_request_params = dict(extra_request_params or {})
 
         self.budget_guard = BudgetGuard(
@@ -252,6 +263,23 @@ class Agent:
         tools = self.registry.to_anthropic_tools()
 
         while True:
+            if step >= self.max_iterations:
+                # Structural backstop, checked before the budget so an
+                # all-unlimited config still terminates.
+                err = BudgetExceededError(
+                    "iterations",
+                    self.max_iterations,
+                    step,
+                    current_cost_usd=state.total_cost_usd,
+                    current_steps=step,
+                    elapsed_seconds=self._time_fn() - started,
+                )
+                self._log(
+                    log, err.event_type, err.to_payload(), run_id=state.run_id
+                )
+                state.status = RunStatus.BUDGET_EXCEEDED
+                return
+
             try:
                 # This run's own spend, not the log's: a shared
                 # orchestration log also holds every other node's cost, and
@@ -526,6 +554,7 @@ class Agent:
         *,
         resolver_note: str = "",
         approval_manager: Optional[ApprovalManager] = None,
+        event_log: Optional[EventLog] = None,
     ) -> RunState:
         """Continue a run that paused for approval.
 
@@ -541,6 +570,9 @@ class Agent:
             approval_manager: Manager holding the pending request. Defaults
                 to the agent's own. The request is marked resolved when one
                 is found; a decision is recorded either way.
+            event_log: Log to continue writing into. Supply the shared log a
+                paused orchestration already wrote to; otherwise one is
+                seeded from the run's own events.
 
         Returns:
             The continued run's final state.
@@ -561,7 +593,11 @@ class Agent:
             total_cost_usd=run_state.total_cost_usd,
             final_answer=run_state.final_answer,
         )
-        log = self._seeded_log(run_state)
+        # A supplied log already holds this run's history, so seeding it
+        # again would duplicate every event.
+        log = (
+            event_log if event_log is not None else self._seeded_log(run_state)
+        )
         started = self._time_fn()
 
         context = self._reconstruct(run_state)
@@ -581,13 +617,21 @@ class Agent:
             outcome = _tool_result_block(block.get("id"), result)
         else:
             # Denial is fed back as a failed tool result rather than ending
-            # the run, so the model can explain or route around it.
-            outcome = {
-                "type": "tool_result",
-                "tool_use_id": block.get("id"),
-                "content": _denial_message(tool_name, resolver_note),
-                "is_error": True,
-            }
+            # the run, so the model can explain or route around it — and it
+            # is logged like any other result. Without that event, a later
+            # resume rebuilding the conversation from the log would find a
+            # tool_use with no matching tool_result and build a request the
+            # API rejects.
+            denial = ToolResult(
+                tool_name=tool_name,
+                result=None,
+                error=_denial_message(tool_name, resolver_note),
+                latency_ms=0.0,
+            )
+            self._log_tool_result(
+                log, tool_name, params, denial, block, None, resumed.run_id
+            )
+            outcome = _tool_result_block(block.get("id"), denial)
 
         results = context.prior_results + [outcome]
 

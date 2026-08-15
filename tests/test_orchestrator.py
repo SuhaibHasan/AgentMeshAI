@@ -5,7 +5,7 @@ import threading
 import pytest
 
 from agentmeshai.agent import Agent
-from agentmeshai.event_log import EventLog
+from agentmeshai.event_log import EventLog, ReplayMismatchError
 from agentmeshai.guardrails import BudgetGuard
 from agentmeshai.models import AgentConfig, EventType, RunStatus, ToolSchema
 from agentmeshai.orchestrator import (
@@ -109,6 +109,29 @@ def goal_capturing_factory(answers: dict, seen: dict):
 
         agent.run = run  # type: ignore[method-assign]
         return agent
+
+    return factory
+
+
+
+def stateful_factory(responses_by_node: dict, gated: tuple = ()):
+    """Reuse one client per node across agent rebuilds.
+
+    Orchestrator.resume() rebuilds a node's agent, and a factory that
+    minted a fresh canned queue each time would re-serve responses the run
+    already consumed. A real client is stateless — the conversation is
+    rebuilt from the event log — so the queue must persist per node.
+    """
+    clients: dict = {}
+
+    def factory(task_node, tool_registry):
+        client = clients.setdefault(
+            task_node.id, FakeClient(list(responses_by_node[task_node.id]))
+        )
+        cfg = task_node.agent_config
+        if task_node.id in gated:
+            cfg.requires_approval_for = ["search_web"]
+        return Agent(cfg, tool_registry, client=client, sleep_fn=lambda _: None)
 
     return factory
 
@@ -838,3 +861,269 @@ def test_an_unrelated_branch_still_runs_when_one_fails() -> None:
 
 def test_empty_graph_runs_to_an_empty_result() -> None:
     assert Orchestrator().run(registry()) == {}
+
+
+# ---------------------------------------------------------------------------
+# Global budget is bounded inside a wave, not just between waves
+# ---------------------------------------------------------------------------
+
+
+def test_global_budget_bounds_a_wide_parallel_wave() -> None:
+    """Ten independent $30 nodes against a $50 ceiling must not all run.
+
+    Checking only between waves would let the whole wave launch blind and
+    overshoot the ceiling several times over.
+    """
+    orchestrator = Orchestrator(
+        budget_guard=BudgetGuard(max_cost_usd=50.0), max_workers=2
+    )
+    answers = {}
+    for index in range(10):
+        node_id = f"n{index}"
+        orchestrator.add_task(node(node_id, f"do {node_id}", max_cost_usd=100.0))
+        answers[node_id] = node_id
+    orchestrator._agent_factory = expensive_factory(answers)
+
+    log = EventLog(run_id="orchestration-1")
+    results = orchestrator.run(registry(), event_log=log)
+
+    # Bounded by what was in flight, not by the whole wave.
+    assert len(results) < 10
+    assert log.total_cost_usd <= 50.0 + 2 * 30.0
+    # Not necessarily the last event: nodes already in flight when the
+    # ceiling tripped keep writing after the breach is recorded.
+    breaches = [
+        event
+        for event in log.get_events()
+        if event.type is EventType.BUDGET_EXCEEDED
+        and event.agent_name == "orchestrator"
+    ]
+    assert len(breaches) == 1
+    assert breaches[0].payload["limit"] == "cost_usd"
+
+
+def test_global_budget_is_checked_before_every_dispatch() -> None:
+    """With one worker the ceiling is exact: no second node is launched."""
+    orchestrator = Orchestrator(
+        budget_guard=BudgetGuard(max_cost_usd=20.0), max_workers=1
+    )
+    answers = {}
+    for node_id in ("a", "b", "c"):
+        orchestrator.add_task(node(node_id, f"do {node_id}", max_cost_usd=100.0))
+        answers[node_id] = node_id
+    orchestrator._agent_factory = expensive_factory(answers)
+
+    log = EventLog(run_id="orchestration-1")
+    results = orchestrator.run(registry(), event_log=log)
+
+    # One $30 node runs, then the ceiling stops the rest.
+    assert len(results) == 1
+    assert log.total_cost_usd == pytest.approx(30.0)
+
+
+# ---------------------------------------------------------------------------
+# Orchestration-level replay
+# ---------------------------------------------------------------------------
+
+
+def test_orchestration_replays_from_its_shared_log(tmp_path) -> None:
+    """The whole multi-agent run reproduces from one recording."""
+    path = tmp_path / "orchestration.jsonl"
+
+    def build(**kwargs):
+        orchestrator = Orchestrator(**kwargs)
+        orchestrator.add_task(node("research", "Research agents"))
+        orchestrator.add_task(
+            node(
+                "analyze",
+                "Analyze {research.output}",
+                depends_on=["research"],
+            )
+        )
+        orchestrator.add_task(
+            node("write", "Write {analyze.output}", depends_on=["analyze"])
+        )
+        return orchestrator
+
+    original = build(event_log_path=path)
+    original._agent_factory = answering_factory(
+        {"research": "FINDINGS", "analyze": "ANALYSIS", "write": "SUMMARY"}
+    )
+    first = original.run(registry(), run_id="orchestration-1")
+
+    # No canned responses at all: a replay that reached the client would fail.
+    def empty_factory(task_node, tool_registry):
+        return Agent(
+            task_node.agent_config,
+            tool_registry,
+            client=FakeClient([]),
+            sleep_fn=lambda _: None,
+        )
+
+    replayed_log = EventLog(run_id="orchestration-2")
+    replayed = build(agent_factory=empty_factory).run(
+        registry(), event_log=replayed_log, replay_from=path
+    )
+
+    assert set(replayed) == set(first) == {"research", "analyze", "write"}
+    for node_id in first:
+        assert replayed[node_id].status is first[node_id].status
+        assert replayed[node_id].final_answer == first[node_id].final_answer
+        assert len(replayed[node_id].events) == len(first[node_id].events)
+    assert replayed_log.total_cost_usd == pytest.approx(
+        EventLog.from_jsonl(path).total_cost_usd
+    )
+
+
+def test_orchestration_replay_diverges_on_a_changed_graph(tmp_path) -> None:
+    """A changed goal is a call the recording never held."""
+    path = tmp_path / "orchestration.jsonl"
+    original = Orchestrator(event_log_path=path)
+    original.add_task(node("research", "Research agents"))
+    original._agent_factory = answering_factory({"research": "FINDINGS"})
+    original.run(registry(), run_id="orchestration-1")
+
+    changed = Orchestrator(
+        agent_factory=lambda n, r: Agent(
+            n.agent_config, r, client=FakeClient([]), sleep_fn=lambda _: None
+        )
+    )
+    changed.add_task(node("research", "Research something else entirely"))
+
+    with pytest.raises(ReplayMismatchError):
+        changed.run(registry(), replay_from=path)
+
+
+# ---------------------------------------------------------------------------
+# Orchestration-level resume
+# ---------------------------------------------------------------------------
+
+
+def test_resume_continues_a_paused_orchestration() -> None:
+    """A paused node is resumed and its blocked dependents then run."""
+    calls: list = []
+    orchestrator = Orchestrator(
+        agent_factory=stateful_factory(
+            {
+                "gated": [
+                    FakeResponse(
+                        [tool_use_block("tu_1", "search_web", {"query": "x"})],
+                        "tool_use",
+                    ),
+                    FakeResponse([text_block("GATED DONE")], "end_turn"),
+                ],
+                "downstream": [
+                    FakeResponse([text_block("DOWNSTREAM DONE")], "end_turn")
+                ],
+            },
+            gated=("gated",),
+        )
+    )
+    orchestrator.add_task(node("gated", "needs approval"))
+    orchestrator.add_task(
+        node("downstream", "Use {gated.output}", depends_on=["gated"])
+    )
+
+    log = EventLog(run_id="orchestration-1")
+    paused = orchestrator.run(registry(calls), event_log=log)
+
+    assert paused["gated"].status is RunStatus.WAITING_APPROVAL
+    assert "downstream" not in paused  # blocked while pending
+    assert calls == []  # the gated tool has not run
+
+    resumed = orchestrator.resume(
+        paused,
+        registry(calls),
+        {"gated": True},
+        event_log=log,
+        resolver_notes={"gated": "approved by reviewer"},
+    )
+
+    assert resumed["gated"].status is RunStatus.COMPLETE
+    assert resumed["gated"].final_answer == "GATED DONE"
+    # The dependent finally ran, with the resumed node's answer available.
+    assert resumed["downstream"].status is RunStatus.COMPLETE
+    assert resumed["downstream"].final_answer == "DOWNSTREAM DONE"
+    assert calls == ["x"]  # the gated tool ran once, after approval
+
+    # The decision is in the same shared log as everything else.
+    types = [event.type for event in log.get_events()]
+    assert EventType.APPROVAL_GRANTED in types
+
+
+def test_resume_of_a_denied_node_still_unblocks_dependents() -> None:
+    orchestrator = Orchestrator(
+        agent_factory=stateful_factory(
+            {
+                "gated": [
+                    FakeResponse(
+                        [tool_use_block("tu_1", "search_web", {"query": "x"})],
+                        "tool_use",
+                    ),
+                    FakeResponse([text_block("PROCEEDED WITHOUT")], "end_turn"),
+                ],
+                "downstream": [FakeResponse([text_block("OK")], "end_turn")],
+            },
+            gated=("gated",),
+        )
+    )
+    orchestrator.add_task(node("gated", "needs approval"))
+    orchestrator.add_task(
+        node("downstream", "Use {gated.output}", depends_on=["gated"])
+    )
+
+    log = EventLog(run_id="orchestration-1")
+    paused = orchestrator.run(registry(), event_log=log)
+    resumed = orchestrator.resume(
+        paused, registry(), {"gated": False}, event_log=log
+    )
+
+    assert resumed["gated"].status is RunStatus.COMPLETE
+    assert resumed["gated"].final_answer == "PROCEEDED WITHOUT"
+    assert resumed["downstream"].status is RunStatus.COMPLETE
+    assert EventType.APPROVAL_DENIED in [e.type for e in log.get_events()]
+
+
+def test_resume_rejects_a_node_that_is_not_paused() -> None:
+    orchestrator = Orchestrator()
+    orchestrator.add_task(node("a", "do a"))
+    orchestrator._agent_factory = answering_factory({"a": "A"})
+
+    log = EventLog(run_id="orchestration-1")
+    results = orchestrator.run(registry(), event_log=log)
+
+    with pytest.raises(KeyError, match="not waiting"):
+        orchestrator.resume(results, registry(), {"a": True}, event_log=log)
+
+
+def test_resume_does_not_rerun_completed_nodes() -> None:
+    """Nodes already finished keep their result; only the rest advance."""
+    orchestrator = Orchestrator(
+        agent_factory=stateful_factory(
+            {
+                "gated": [
+                    FakeResponse(
+                        [tool_use_block("tu_1", "search_web", {"query": "x"})],
+                        "tool_use",
+                    ),
+                    FakeResponse([text_block("GATED")], "end_turn"),
+                ],
+                "free": [FakeResponse([text_block("FREE")], "end_turn")],
+            },
+            gated=("gated",),
+        )
+    )
+    orchestrator.add_task(node("gated", "needs approval"))
+    orchestrator.add_task(node("free", "independent"))
+
+    log = EventLog(run_id="orchestration-1")
+    paused = orchestrator.run(registry(), event_log=log)
+    assert paused["free"].status is RunStatus.COMPLETE
+
+    resumed = orchestrator.resume(
+        paused, registry(), {"gated": True}, event_log=log
+    )
+
+    # `free` is carried through untouched, not run a second time.
+    assert resumed["free"] is paused["free"]
+    assert resumed["gated"].status is RunStatus.COMPLETE

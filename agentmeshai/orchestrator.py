@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -279,6 +279,7 @@ class Orchestrator:
         *,
         run_id: Optional[str] = None,
         event_log: Optional[EventLog] = None,
+        replay_from: Optional[PathLike] = None,
     ) -> dict[str, RunState]:
         """Run the graph and return each node's final state.
 
@@ -297,6 +298,12 @@ class Orchestrator:
             shared_tool_registry: Tools available to every agent.
             run_id: Id for the orchestration as a whole.
             event_log: Shared log to record into. Created when omitted.
+            replay_from: A recording of a previous orchestration to replay
+                instead of making real calls. Every node serves its model
+                and tool responses from it, so the whole multi-agent run
+                reproduces. Each node reads the recording independently, so
+                a diverged node raises rather than silently reading another
+                node's responses.
 
         Returns:
             The state of every node that ran, by node id. Nodes skipped for
@@ -312,77 +319,199 @@ class Orchestrator:
         log = event_log if event_log is not None else EventLog(
             path=self.event_log_path, run_id=orchestration_id
         )
-        started = self._time_fn()
+        return self._execute(
+            shared_tool_registry,
+            log,
+            orchestration_id,
+            replay_from=replay_from,
+        )
 
-        results: dict[str, RunState] = {}
-        outputs: dict[str, Optional[str]] = {}
-        completed: set[str] = set()
+    def resume(
+        self,
+        results: dict[str, RunState],
+        shared_tool_registry: ToolRegistry,
+        approvals: dict[str, bool],
+        *,
+        event_log: EventLog,
+        run_id: Optional[str] = None,
+        resolver_notes: Optional[dict[str, str]] = None,
+    ) -> dict[str, RunState]:
+        """Resolve paused nodes and carry the orchestration on.
+
+        Nodes that paused on ``WAITING_APPROVAL`` are resumed with the
+        decisions given, and the graph then continues — including the
+        dependents that were blocked while their input was pending.
+
+        Args:
+            results: The partial results :meth:`run` returned.
+            shared_tool_registry: Tools available to every agent.
+            approvals: Decision per paused node id.
+            event_log: The shared log the paused orchestration wrote to.
+                Required — resuming into a fresh log would lose the history
+                the paused nodes need to rebuild their conversations.
+            run_id: Id for the orchestration as a whole.
+            resolver_notes: Optional per-node reason for the decision.
+
+        Returns:
+            Every node's state, the previously paused ones now continued.
+
+        Raises:
+            KeyError: If a decision names a node that is not paused.
+        """
+        self.validate()
+        notes = resolver_notes or {}
+        carried = dict(results)
+
+        for node_id, approved in approvals.items():
+            state = carried.get(node_id)
+            if state is None or state.status is not RunStatus.WAITING_APPROVAL:
+                raise KeyError(
+                    f"Task {node_id!r} is not waiting on an approval "
+                    f"(status: {state.status.value if state else 'not run'})."
+                )
+            agent = self._build_agent(self.tasks[node_id], shared_tool_registry)
+            carried[node_id] = agent.resume(
+                state,
+                approved,
+                resolver_note=notes.get(node_id, ""),
+                approval_manager=self.approval_manager,
+                event_log=event_log,
+            )
+
+        return self._execute(
+            shared_tool_registry,
+            event_log,
+            run_id or str(uuid.uuid4()),
+            seed=carried,
+        )
+
+    def _execute(
+        self,
+        registry: ToolRegistry,
+        log: EventLog,
+        orchestration_id: str,
+        *,
+        replay_from: Optional[PathLike] = None,
+        seed: Optional[dict[str, RunState]] = None,
+    ) -> dict[str, RunState]:
+        """Run every node whose dependencies are satisfied, wave by wave."""
+        started = self._time_fn()
+        results: dict[str, RunState] = dict(seed or {})
+        outputs: dict[str, Optional[str]] = {
+            node_id: state.final_answer
+            for node_id, state in results.items()
+            if state.status is RunStatus.COMPLETE
+        }
+        completed = set(outputs)
+
+        def within_budget(pending: list[str]) -> bool:
+            """Check the global ceiling, recording a breach against the run."""
+            try:
+                self.budget_guard.check(
+                    log.total_cost_usd, len(results), self._time_fn() - started
+                )
+            except BudgetExceededError as err:
+                log.append(
+                    Event(
+                        type=err.event_type,
+                        agent_name="orchestrator",
+                        payload={**err.to_payload(), "pending_tasks": pending},
+                        run_id=orchestration_id,
+                    )
+                )
+                return False
+            return True
 
         for level in self.topological_order():
             runnable = [
                 node_id
                 for node_id in level
-                if set(self.tasks[node_id].depends_on) <= completed
+                if node_id not in results
+                and set(self.tasks[node_id].depends_on) <= completed
             ]
             if not runnable:
-                break
+                continue
 
-            try:
-                self.budget_guard.check(
-                    log.total_cost_usd,
-                    len(results),
-                    self._time_fn() - started,
-                )
-            except BudgetExceededError as err:
-                # The whole orchestration stops here: the ceiling is on the
-                # run as a whole, not on any one agent, and every remaining
-                # node would spend against it.
-                log.append(
-                    Event(
-                        type=err.event_type,
-                        agent_name="orchestrator",
-                        payload={**err.to_payload(), "pending_tasks": runnable},
-                        run_id=orchestration_id,
-                    )
-                )
-                break
-
-            for node_id, state in self._run_wave(
-                runnable, shared_tool_registry, log, outputs
-            ).items():
+            wave, budget_ok = self._dispatch(
+                runnable, registry, log, outputs, within_budget, replay_from
+            )
+            for node_id, state in wave.items():
                 results[node_id] = state
                 if state.status is RunStatus.COMPLETE:
                     completed.add(node_id)
                     outputs[node_id] = state.final_answer
 
+            if not budget_ok:
+                break
+
         return results
 
-    def _run_wave(
+    def _dispatch(
         self,
         node_ids: list[str],
         registry: ToolRegistry,
         log: EventLog,
         outputs: dict[str, Optional[str]],
-    ) -> dict[str, RunState]:
-        """Run one wave of independent nodes concurrently."""
-        if len(node_ids) == 1:
-            node_id = node_ids[0]
-            return {node_id: self._run_node(node_id, registry, log, outputs)}
+        within_budget: Callable[[list[str]], bool],
+        replay_from: Optional[PathLike],
+    ) -> tuple[dict[str, RunState], bool]:
+        """Run one wave with bounded concurrency, stopping on a breach.
 
-        workers = self.max_workers or len(node_ids)
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {
-                node_id: pool.submit(
-                    self._run_node, node_id, registry, log, outputs
+        The global ceiling is re-checked before *every* dispatch, not only
+        between waves. A wave of N independent nodes launched blind would
+        otherwise overshoot the ceiling by the whole wave's spend; here the
+        overshoot is bounded by what is already in flight, which is the most
+        any check can promise — a call already issued cannot be un-spent.
+
+        Returns:
+            The wave's results, and whether the budget still allows more.
+        """
+        results: dict[str, RunState] = {}
+        pending = list(node_ids)
+        workers = self.max_workers or len(pending) or 1
+
+        if workers == 1:
+            while pending:
+                if not within_budget(pending):
+                    return results, False
+                node_id = pending.pop(0)
+                results[node_id] = self._run_node(
+                    node_id, registry, log, outputs, replay_from
                 )
-                for node_id in node_ids
-            }
-            # future.result() re-raises: a genuinely unexpected failure — a
-            # diverged replay, say — belongs to the caller, not buried in a
-            # per-node status.
-            return {
-                node_id: future.result() for node_id, future in futures.items()
-            }
+            return results, True
+
+        budget_ok = True
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            in_flight: dict[Any, str] = {}
+            while in_flight or (pending and budget_ok):
+                while pending and budget_ok and len(in_flight) < workers:
+                    if not within_budget(pending):
+                        budget_ok = False
+                        break
+                    node_id = pending.pop(0)
+                    in_flight[
+                        pool.submit(
+                            self._run_node,
+                            node_id,
+                            registry,
+                            log,
+                            outputs,
+                            replay_from,
+                        )
+                    ] = node_id
+
+                if not in_flight:
+                    break
+
+                done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                for future in done:
+                    node_id = in_flight.pop(future)
+                    # result() re-raises: a genuinely unexpected failure — a
+                    # diverged replay, say — belongs to the caller, not
+                    # buried in a per-node status.
+                    results[node_id] = future.result()
+
+        return results, budget_ok
 
     def _run_node(
         self,
@@ -390,6 +519,7 @@ class Orchestrator:
         registry: ToolRegistry,
         log: EventLog,
         outputs: dict[str, Optional[str]],
+        replay_from: Optional[PathLike] = None,
     ) -> RunState:
         """Build the agent for one node and run it against the shared log."""
         node = self.tasks[node_id]
@@ -398,6 +528,7 @@ class Orchestrator:
             node.render_goal(outputs),
             run_id=self._node_run_id(node_id),
             event_log=log,
+            replay_from=replay_from,
         )
 
     def _build_agent(self, node: TaskNode, registry: ToolRegistry) -> Agent:

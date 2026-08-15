@@ -19,3 +19,8 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["agentmeshai*"]
+
+[tool.pytest.ini_options]
+markers = [
+    "integration: talks to the real Anthropic API; needs AGENTMESHAI_INTEGRATION=1 and credentials",
+]
