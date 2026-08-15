@@ -18,6 +18,7 @@ from agentmeshai.event_log import (
 from agentmeshai.guardrails import BudgetGuard, BudgetExceededError
 from agentmeshai.models import AgentConfig, EventType, RunStatus, ToolSchema
 from agentmeshai.registry import ToolRegistry
+from tests.request_validation import validate_request
 
 
 # ---------------------------------------------------------------------------
@@ -38,6 +39,10 @@ def text_block(text: str) -> FakeBlock:
 
 def tool_use_block(tool_id: str, name: str, params: dict) -> FakeBlock:
     return FakeBlock(type="tool_use", id=tool_id, name=name, input=params)
+
+
+def thinking_block(text: str, signature: str = "sig") -> FakeBlock:
+    return FakeBlock(type="thinking", thinking=text, signature=signature)
 
 
 class FakeUsage:
@@ -65,11 +70,21 @@ class FakeResponse:
 
 
 class FakeMessages:
+    """Records every call and validates its shape before answering.
+
+    Every test that goes through this fake — the whole suite, not just the
+    ones that ask for it — gets its request checked against the real SDK's
+    request type plus a handful of hand-written structural rules. See
+    tests/request_validation.py for exactly what that does and does not
+    catch.
+    """
+
     def __init__(self, responses: list) -> None:
         self._responses = list(responses)
         self.calls: list[dict] = []
 
     def create(self, **kwargs: Any) -> FakeResponse:
+        validate_request(kwargs)
         self.calls.append(kwargs)
         if not self._responses:
             raise AssertionError(
@@ -927,3 +942,111 @@ def test_a_budget_ceiling_still_trips_before_the_backstop() -> None:
 
     assert len(client.calls) == 2
     assert state.events[-1].payload["limit"] == "steps"
+
+
+# ---------------------------------------------------------------------------
+# Thinking-block round trip
+#
+# Anthropic requires thinking blocks on an assistant turn to be echoed back
+# to the API unchanged on the next request to the same model — dropping or
+# editing them is a 400. _normalize_response reduces a response to only the
+# blocks the loop acts on (text, tool_use); if it silently drops thinking
+# blocks, a run using extra_request_params={"thinking": ...} would build a
+# malformed history the moment the model thinks before calling a tool.
+# ---------------------------------------------------------------------------
+
+
+def test_thinking_blocks_survive_into_the_next_request() -> None:
+    client = FakeClient(
+        [
+            FakeResponse(
+                [
+                    thinking_block("considering which tool to use", "sig-1"),
+                    tool_use_block("tu_1", "search_web", {"query": "agents"}),
+                ],
+                "tool_use",
+            ),
+            FakeResponse([text_block("Found it.")], "end_turn"),
+        ]
+    )
+    agent = Agent(
+        make_config(),
+        make_registry(),
+        client=client,
+        extra_request_params={"thinking": {"type": "adaptive"}},
+    )
+
+    state = agent.run("find agents")
+
+    assert state.status is RunStatus.COMPLETE
+    # The second request's history must carry the thinking block from the
+    # first response back unchanged, alongside the tool_use it preceded.
+    followup_assistant_turn = client.messages.calls[1]["messages"][1]
+    assert followup_assistant_turn["role"] == "assistant"
+    block_types = [b["type"] for b in followup_assistant_turn["content"]]
+    assert "thinking" in block_types, (
+        "thinking block was dropped from the replayed history — this is "
+        "exactly the failure mode flagged in review: a run using adaptive "
+        "thinking would send a malformed request on its second turn"
+    )
+    thinking = next(
+        b for b in followup_assistant_turn["content"] if b["type"] == "thinking"
+    )
+    assert thinking["thinking"] == "considering which tool to use"
+    assert thinking["signature"] == "sig-1"
+
+
+def test_thinking_block_content_is_preserved_byte_for_byte() -> None:
+    """Not just present — unchanged. The API rejects an edited thinking block."""
+    original_text = "step 1: check the cache\nstep 2: call search_web"
+    client = FakeClient(
+        [
+            FakeResponse(
+                [
+                    thinking_block(original_text, "sig-exact"),
+                    tool_use_block("tu_1", "search_web", {"query": "x"}),
+                ],
+                "tool_use",
+            ),
+            FakeResponse([text_block("done")], "end_turn"),
+        ]
+    )
+    agent = Agent(
+        make_config(),
+        make_registry(),
+        client=client,
+        extra_request_params={"thinking": {"type": "adaptive"}},
+    )
+
+    agent.run("goal")
+
+    sent = client.messages.calls[1]["messages"][1]["content"]
+    thinking = next(b for b in sent if b["type"] == "thinking")
+    assert thinking["thinking"] == original_text
+    assert thinking["signature"] == "sig-exact"
+
+
+def test_thinking_only_turn_is_still_a_valid_request() -> None:
+    """A turn that only thinks (no tool_use, no text) must not vanish."""
+    client = FakeClient(
+        [
+            FakeResponse(
+                [
+                    thinking_block("just reasoning, no tool call needed"),
+                    text_block("Here is my answer."),
+                ],
+                "end_turn",
+            ),
+        ]
+    )
+    agent = Agent(
+        make_config(),
+        make_registry(),
+        client=client,
+        extra_request_params={"thinking": {"type": "adaptive"}},
+    )
+
+    state = agent.run("goal")
+
+    assert state.status is RunStatus.COMPLETE
+    assert state.final_answer == "Here is my answer."

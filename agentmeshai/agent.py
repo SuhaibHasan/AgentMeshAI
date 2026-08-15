@@ -889,9 +889,13 @@ class Agent:
 def _normalize_response(response: Any) -> dict[str, Any]:
     """Reduce an SDK response to the plain dict the loop and replay share.
 
-    Only the blocks the loop acts on are kept. Anything else the model
-    returns (thinking blocks, server-tool blocks) is dropped rather than
-    guessed at.
+    Blocks the loop acts on (``text``, ``tool_use``) are kept in full.
+    ``thinking`` and ``redacted_thinking`` blocks are kept too, verbatim —
+    the API requires them echoed back byte-for-byte on the next request to
+    the same model when extended or adaptive thinking is enabled; silently
+    dropping them here would build a malformed history the moment a caller
+    turns thinking on via ``extra_request_params``. Anything else the model
+    returns (server-tool blocks) is dropped rather than guessed at.
 
     Args:
         response: A Messages API response object.
@@ -914,6 +918,18 @@ def _normalize_response(response: Any) -> dict[str, Any]:
                     "input": dict(block.input or {}),
                 }
             )
+        elif block_type == "thinking":
+            # Preserved exactly as received — this text and signature must
+            # round-trip unchanged, not be reconstructed from parts.
+            content.append(
+                {
+                    "type": "thinking",
+                    "thinking": block.thinking,
+                    "signature": block.signature,
+                }
+            )
+        elif block_type == "redacted_thinking":
+            content.append({"type": "redacted_thinking", "data": block.data})
 
     usage = getattr(response, "usage", None)
     return {
