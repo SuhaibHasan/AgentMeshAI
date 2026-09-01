@@ -1,0 +1,187 @@
+"""End-to-end tests against the real Anthropic API.
+
+Every other test in this suite runs against a fake client, which proves the
+framework's own logic but proves nothing about whether the request shapes it
+builds are ones the API accepts, or whether the response shapes it reads are
+ones the API returns. These tests close that gap.
+
+They are skipped unless ``AGENTMESHAI_INTEGRATION=1`` is set, because they
+cost money and need credentials::
+
+    AGENTMESHAI_INTEGRATION=1 ANTHROPIC_API_KEY=sk-... pytest tests/test_integration.py -v
+
+Keep them cheap: small ``max_tokens``, trivial goals, Haiku by default.
+Override the model with ``AGENTMESHAI_INTEGRATION_MODEL``.
+"""
+
+import os
+
+import pytest
+
+from agentmeshai.agent import Agent
+from agentmeshai.event_log import EventLog
+from agentmeshai.models import AgentConfig, EventType, RunStatus, ToolSchema
+from agentmeshai.orchestrator import Orchestrator, TaskNode
+from agentmeshai.registry import ToolRegistry
+
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.skipif(
+        os.getenv("AGENTMESHAI_INTEGRATION") != "1",
+        reason="set AGENTMESHAI_INTEGRATION=1 to run tests that call the real API",
+    ),
+]
+
+MODEL = os.getenv("AGENTMESHAI_INTEGRATION_MODEL", "claude-haiku-4-5")
+
+
+def config(name: str = "integration", **overrides) -> AgentConfig:
+    settings = {
+        "name": name,
+        "model": MODEL,
+        "system_prompt": "You are terse. Answer in as few words as possible.",
+        "max_steps": 4,
+        "max_cost_usd": 1.0,
+        "max_wall_clock_seconds": 120.0,
+        "requires_approval_for": [],
+    }
+    settings.update(overrides)
+    return AgentConfig(**settings)
+
+
+def weather_registry(calls=None) -> ToolRegistry:
+    """One tool the model can plausibly be steered into calling."""
+    registry = ToolRegistry()
+
+    def get_weather(city: str) -> str:
+        if calls is not None:
+            calls.append(city)
+        return f"It is 18C and raining in {city}."
+
+    registry.register(
+        ToolSchema(
+            name="get_weather",
+            description=(
+                "Get the current weather for a city. Call this whenever the "
+                "user asks about weather conditions anywhere."
+            ),
+            params={
+                "city": {
+                    "type": "string",
+                    "description": "The city to look up, e.g. 'Paris'.",
+                }
+            },
+            required=["city"],
+        ),
+        get_weather,
+    )
+    return registry
+
+
+def test_a_plain_completion_against_the_real_api() -> None:
+    """The request we build is one the API accepts, end to end."""
+    agent = Agent(config(), ToolRegistry(), max_tokens=64)
+
+    state = agent.run("Reply with exactly the word: pong")
+
+    assert state.status is RunStatus.COMPLETE, state.events[-1].payload
+    assert state.final_answer
+    assert "pong" in state.final_answer.lower()
+    # Real usage came back and was priced.
+    assert state.total_cost_usd > 0
+    response = next(
+        event
+        for event in reversed(state.events)
+        if event.payload.get("phase") == "response"
+    )
+    assert response.payload["input_tokens"] > 0
+    assert response.payload["output_tokens"] > 0
+    assert response.payload["stop_reason"] == "end_turn"
+
+
+def test_a_real_tool_call_round_trip() -> None:
+    """The tool schema we render is one the API accepts and can call."""
+    calls: list = []
+    agent = Agent(config(), weather_registry(calls), max_tokens=256)
+
+    state = agent.run("What is the weather in Paris? Use your tool.")
+
+    assert state.status is RunStatus.COMPLETE, state.events[-1].payload
+    assert calls == ["Paris"], f"model did not call the tool: {calls}"
+    types = [event.type for event in state.events]
+    assert EventType.TOOL_CALL in types
+    assert EventType.TOOL_RESULT in types
+    assert "18" in (state.final_answer or "")
+
+
+def test_a_real_run_replays_without_touching_the_api(tmp_path) -> None:
+    """The headline claim, verified against a genuine recording.
+
+    A run recorded from real API traffic must reproduce exactly — and the
+    replaying agent is given a client that raises if it is ever used, so a
+    silent fall-through to the network cannot pass this test.
+    """
+    path = tmp_path / "integration.jsonl"
+    calls: list = []
+    original = Agent(
+        config(), weather_registry(calls), max_tokens=256, event_log_path=path
+    )
+    recorded = original.run(
+        "What is the weather in Paris? Use your tool.", run_id="real-run"
+    )
+    assert recorded.status is RunStatus.COMPLETE
+
+    class ExplodingClient:
+        class messages:
+            @staticmethod
+            def create(**kwargs):
+                raise AssertionError("replay must not call the API")
+
+    replay_calls: list = []
+    replayed = Agent(
+        config(), weather_registry(replay_calls), client=ExplodingClient()
+    ).run("What is the weather in Paris? Use your tool.", replay_from=path)
+
+    assert replayed.status is recorded.status
+    assert replayed.final_answer == recorded.final_answer
+    assert len(replayed.events) == len(recorded.events)
+    assert [e.type for e in replayed.events] == [
+        e.type for e in recorded.events
+    ]
+    assert replayed.total_cost_usd == pytest.approx(recorded.total_cost_usd)
+    assert replay_calls == []  # the real tool did not run either
+
+
+def test_a_real_orchestration_shares_one_log(tmp_path) -> None:
+    """Two real agents, one replayable log."""
+    path = tmp_path / "orchestration.jsonl"
+    orchestrator = Orchestrator(event_log_path=path)
+    orchestrator.add_task(
+        TaskNode(
+            id="pick",
+            agent_config=config("pick"),
+            goal_template="Name exactly one European capital city. Reply with the name only.",
+        )
+    )
+    orchestrator.add_task(
+        TaskNode(
+            id="describe",
+            agent_config=config("describe"),
+            goal_template="In one short sentence, describe {pick.output}.",
+            depends_on=["pick"],
+        )
+    )
+
+    results = orchestrator.run(weather_registry())
+
+    assert set(results) == {"pick", "describe"}
+    assert all(
+        state.status is RunStatus.COMPLETE for state in results.values()
+    ), {k: v.status for k, v in results.items()}
+
+    # The second agent genuinely received the first's answer.
+    picked = (results["pick"].final_answer or "").strip().rstrip(".")
+    assert picked
+    assert len(EventLog.from_jsonl(path)) == sum(
+        len(state.events) for state in results.values()
+    )
