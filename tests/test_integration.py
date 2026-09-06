@@ -19,7 +19,7 @@ import os
 import pytest
 
 from agentmeshai.agent import Agent
-from agentmeshai.event_log import EventLog
+from agentmeshai.event_log import EventLog, ReplayDivergenceError, ReplayLog
 from agentmeshai.models import AgentConfig, EventType, RunStatus, ToolSchema
 from agentmeshai.orchestrator import Orchestrator, TaskNode
 from agentmeshai.registry import ToolRegistry
@@ -278,3 +278,114 @@ def test_a_real_orchestration_shares_one_log(tmp_path) -> None:
     assert len(EventLog.from_jsonl(path)) == sum(
         len(state.events) for state in results.values()
     )
+
+
+def test_a_real_approval_pause_and_resume() -> None:
+    """A gated tool call against a real model: genuinely pauses, then resumes.
+
+    Every approval test elsewhere in the suite uses a fake client that
+    scripts the model into requesting the gated tool. Here the real model
+    decides to call it, on its own, and the pause/resume round trip runs
+    against real API responses on both sides.
+    """
+    calls: list = []
+    agent = Agent(
+        config(requires_approval_for=["get_weather"]),
+        weather_registry(calls),
+        max_tokens=256,
+    )
+
+    paused = agent.run("What is the weather in Paris? Use your tool to find out.")
+
+    assert paused.status is RunStatus.WAITING_APPROVAL, paused.events[-1].payload
+    assert calls == []  # never executed before approval
+    approval_event = paused.events[-1]
+    assert approval_event.type is EventType.APPROVAL_REQUESTED
+    assert approval_event.payload["tool_name"] == "get_weather"
+
+    resumed = agent.resume(
+        paused, approved=True, resolver_note="approved by integration test"
+    )
+
+    assert resumed.status is RunStatus.COMPLETE, resumed.events[-1].payload
+    assert calls == ["Paris"]  # ran exactly once, only after approval
+    assert "18" in (resumed.final_answer or "")
+
+
+def test_a_real_orchestration_runs_independent_nodes_concurrently() -> None:
+    """Two independent real API calls must genuinely overlap in time.
+
+    The fake-client test for this (test_orchestrator.py) uses a
+    threading.Barrier to force overlap deterministically. This is the
+    version that proves the same claim under real network latency and
+    real thread dispatch, with no synthetic synchronization.
+    """
+    orchestrator = Orchestrator(max_workers=2)
+    orchestrator.add_task(
+        TaskNode(
+            id="alpha",
+            agent_config=config("alpha"),
+            goal_template="Reply with exactly the word: alpha",
+        )
+    )
+    orchestrator.add_task(
+        TaskNode(
+            id="beta",
+            agent_config=config("beta"),
+            goal_template="Reply with exactly the word: beta",
+        )
+    )
+
+    log = EventLog(run_id="concurrency-check")
+    results = orchestrator.run(ToolRegistry(), event_log=log)
+
+    assert all(
+        state.status is RunStatus.COMPLETE for state in results.values()
+    ), {k: v.status for k, v in results.items()}
+
+    alpha_events = orchestrator.events_for(log, "alpha")
+    beta_events = orchestrator.events_for(log, "beta")
+    alpha_span = (alpha_events[0].timestamp, alpha_events[-1].timestamp)
+    beta_span = (beta_events[0].timestamp, beta_events[-1].timestamp)
+
+    assert alpha_span[0] <= beta_span[1] and beta_span[0] <= alpha_span[1], (
+        "the two nodes' real API calls did not overlap in time — they may "
+        f"have run sequentially instead of concurrently. alpha={alpha_span} "
+        f"beta={beta_span}"
+    )
+
+
+def test_a_real_recording_raises_divergence_when_asked_too_many_times(
+    tmp_path,
+) -> None:
+    """ReplayDivergenceError against a genuine recording, not a hand-built one.
+
+    Every divergence test elsewhere in the suite constructs its own JSONL
+    by hand. This records one real call, then asks the replay for that
+    exact response one more time than it was ever recorded — proving
+    divergence detection holds against the real shape of a recorded
+    input_hash and response, not just a shape this suite invented.
+    """
+    path = tmp_path / "divergence.jsonl"
+    agent = Agent(config(), ToolRegistry(), max_tokens=64, event_log_path=path)
+    recorded = agent.run("Reply with exactly the word: pong")
+    assert recorded.status is RunStatus.COMPLETE
+
+    response_event = next(
+        event
+        for event in EventLog.from_jsonl(path).get_events()
+        if event.type is EventType.LLM_CALL and event.payload.get("phase") == "response"
+    )
+    input_hash = response_event.payload["input_hash"]
+
+    replay = ReplayLog(path)
+    # Once is fine — this is genuinely what was recorded.
+    assert replay.get_recorded_response(EventType.LLM_CALL, input_hash) is not None
+
+    # Asking again exceeds what was actually recorded for this key.
+    with pytest.raises(ReplayDivergenceError) as excinfo:
+        replay.get_recorded_response(EventType.LLM_CALL, input_hash)
+
+    assert excinfo.value.recorded_count == 1
+    assert excinfo.value.requested_count == 2
+    assert excinfo.value.event_type is EventType.LLM_CALL
