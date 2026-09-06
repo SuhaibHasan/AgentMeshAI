@@ -158,6 +158,93 @@ def test_a_real_run_replays_without_touching_the_api(tmp_path) -> None:
     assert replay_calls == []  # the real tool did not run either
 
 
+_ADAPTIVE_ONLY_MODELS = {
+    "claude-fable-5",
+    "claude-mythos-5",
+    "claude-opus-5",
+    "claude-opus-4-8",
+    "claude-opus-4-7",
+    "claude-sonnet-5",
+}
+
+
+def _thinking_params_for(model: str) -> dict:
+    """Return ``extra_request_params`` that turn thinking on for ``model``.
+
+    Newer models (Opus 5/4.8/4.7, Sonnet 5, Fable 5, Mythos 5) only accept
+    adaptive thinking — the classic ``enabled`` + ``budget_tokens`` form
+    returns a 400. Older models, including Haiku 4.5 (this suite's
+    cost-conscious default), support only the classic form — and it
+    *forces* a thinking block onto every assistant turn rather than
+    leaving it to the model's judgment the way ``adaptive`` does, which is
+    exactly what makes it the reliable choice for reproducing the round
+    trip below rather than hoping the model decides to think.
+    """
+    if model in _ADAPTIVE_ONLY_MODELS:
+        return {"thinking": {"type": "adaptive"}}
+    return {"thinking": {"type": "enabled", "budget_tokens": 1024}}
+
+
+def test_thinking_blocks_survive_a_real_multi_turn_tool_call() -> None:
+    """The exact bug fixed earlier this session, checked against a real response.
+
+    ``_normalize_response`` must preserve ``thinking``/``redacted_thinking``
+    blocks byte-for-byte across turns — the API requires them echoed back
+    unchanged on the next request to the same model. If that fix regressed,
+    the assistant's first turn would carry a thinking block followed by a
+    tool_use block, the framework would silently drop the thinking block
+    when building history, and the *second* real API call in this test —
+    now missing a thinking block the API expects given thinking is still
+    enabled — would be rejected outright. That surfaces here as the run
+    ending FAILED instead of COMPLETE: a real, previously-true failure
+    mode, not a hypothetical one. (The same scenario is also exercised
+    against a fake client in test_agent.py; this is the version that
+    proves it holds against genuine API behavior.)
+    """
+    agent = Agent(
+        config(
+            system_prompt=(
+                "Think through which tool to use before calling it, then "
+                "answer tersely."
+            )
+        ),
+        weather_registry(calls := []),
+        max_tokens=4096,
+        extra_request_params=_thinking_params_for(MODEL),
+    )
+
+    state = agent.run("What is the weather in Paris? Use your tool to find out.")
+
+    assert state.status is RunStatus.COMPLETE, (
+        "run did not complete — if this is a 400 about a missing or "
+        "invalid thinking block, _normalize_response is dropping thinking "
+        f"blocks again. Last event: {state.events[-1].payload}"
+    )
+    assert calls == ["Paris"], f"model did not call the tool: {calls}"
+
+    # Confirm the API actually produced a thinking block to round-trip —
+    # otherwise a COMPLETE status alone wouldn't prove the fix did anything.
+    first_response = next(
+        event
+        for event in state.events
+        if event.type is EventType.LLM_CALL and event.payload.get("phase") == "response"
+    )
+    block_types = {
+        block.get("type")
+        for block in first_response.payload["response"]["content"]
+    }
+    assert block_types & {"thinking", "redacted_thinking"}, (
+        "the model did not produce a thinking block for this turn, so the "
+        "round trip this test exists to check was never exercised — "
+        f"blocks returned: {block_types}"
+    )
+
+    # A real final answer, produced on the turn AFTER the thinking block
+    # had to be echoed back — proof the round trip worked, not just that
+    # no exception happened to be raised.
+    assert "18" in (state.final_answer or "")
+
+
 def test_a_real_orchestration_shares_one_log(tmp_path) -> None:
     """Two real agents, one replayable log."""
     path = tmp_path / "orchestration.jsonl"
