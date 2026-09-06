@@ -19,7 +19,7 @@ import os
 import pytest
 
 from agentmeshai.agent import Agent
-from agentmeshai.event_log import EventLog
+from agentmeshai.event_log import EventLog, ReplayDivergenceError, ReplayLog
 from agentmeshai.models import AgentConfig, EventType, RunStatus, ToolSchema
 from agentmeshai.orchestrator import Orchestrator, TaskNode
 from agentmeshai.registry import ToolRegistry
@@ -139,7 +139,13 @@ def test_a_real_run_replays_without_touching_the_api(tmp_path) -> None:
 
     replay_calls: list = []
     replayed = Agent(
-        config(), weather_registry(replay_calls), client=ExplodingClient()
+        config(),
+        weather_registry(replay_calls),
+        client=ExplodingClient(),
+        max_tokens=256,  # must match the recording's config, or every
+                         # request hashes differently and replay diverges —
+                         # this is not a fake-client-only concern; caught
+                         # against a real recording, see docs/agent.md.
     ).run("What is the weather in Paris? Use your tool.", replay_from=path)
 
     assert replayed.status is recorded.status
@@ -150,6 +156,93 @@ def test_a_real_run_replays_without_touching_the_api(tmp_path) -> None:
     ]
     assert replayed.total_cost_usd == pytest.approx(recorded.total_cost_usd)
     assert replay_calls == []  # the real tool did not run either
+
+
+_ADAPTIVE_ONLY_MODELS = {
+    "claude-fable-5",
+    "claude-mythos-5",
+    "claude-opus-5",
+    "claude-opus-4-8",
+    "claude-opus-4-7",
+    "claude-sonnet-5",
+}
+
+
+def _thinking_params_for(model: str) -> dict:
+    """Return ``extra_request_params`` that turn thinking on for ``model``.
+
+    Newer models (Opus 5/4.8/4.7, Sonnet 5, Fable 5, Mythos 5) only accept
+    adaptive thinking — the classic ``enabled`` + ``budget_tokens`` form
+    returns a 400. Older models, including Haiku 4.5 (this suite's
+    cost-conscious default), support only the classic form — and it
+    *forces* a thinking block onto every assistant turn rather than
+    leaving it to the model's judgment the way ``adaptive`` does, which is
+    exactly what makes it the reliable choice for reproducing the round
+    trip below rather than hoping the model decides to think.
+    """
+    if model in _ADAPTIVE_ONLY_MODELS:
+        return {"thinking": {"type": "adaptive"}}
+    return {"thinking": {"type": "enabled", "budget_tokens": 1024}}
+
+
+def test_thinking_blocks_survive_a_real_multi_turn_tool_call() -> None:
+    """The exact bug fixed earlier this session, checked against a real response.
+
+    ``_normalize_response`` must preserve ``thinking``/``redacted_thinking``
+    blocks byte-for-byte across turns — the API requires them echoed back
+    unchanged on the next request to the same model. If that fix regressed,
+    the assistant's first turn would carry a thinking block followed by a
+    tool_use block, the framework would silently drop the thinking block
+    when building history, and the *second* real API call in this test —
+    now missing a thinking block the API expects given thinking is still
+    enabled — would be rejected outright. That surfaces here as the run
+    ending FAILED instead of COMPLETE: a real, previously-true failure
+    mode, not a hypothetical one. (The same scenario is also exercised
+    against a fake client in test_agent.py; this is the version that
+    proves it holds against genuine API behavior.)
+    """
+    agent = Agent(
+        config(
+            system_prompt=(
+                "Think through which tool to use before calling it, then "
+                "answer tersely."
+            )
+        ),
+        weather_registry(calls := []),
+        max_tokens=4096,
+        extra_request_params=_thinking_params_for(MODEL),
+    )
+
+    state = agent.run("What is the weather in Paris? Use your tool to find out.")
+
+    assert state.status is RunStatus.COMPLETE, (
+        "run did not complete — if this is a 400 about a missing or "
+        "invalid thinking block, _normalize_response is dropping thinking "
+        f"blocks again. Last event: {state.events[-1].payload}"
+    )
+    assert calls == ["Paris"], f"model did not call the tool: {calls}"
+
+    # Confirm the API actually produced a thinking block to round-trip —
+    # otherwise a COMPLETE status alone wouldn't prove the fix did anything.
+    first_response = next(
+        event
+        for event in state.events
+        if event.type is EventType.LLM_CALL and event.payload.get("phase") == "response"
+    )
+    block_types = {
+        block.get("type")
+        for block in first_response.payload["response"]["content"]
+    }
+    assert block_types & {"thinking", "redacted_thinking"}, (
+        "the model did not produce a thinking block for this turn, so the "
+        "round trip this test exists to check was never exercised — "
+        f"blocks returned: {block_types}"
+    )
+
+    # A real final answer, produced on the turn AFTER the thinking block
+    # had to be echoed back — proof the round trip worked, not just that
+    # no exception happened to be raised.
+    assert "18" in (state.final_answer or "")
 
 
 def test_a_real_orchestration_shares_one_log(tmp_path) -> None:
@@ -185,3 +278,114 @@ def test_a_real_orchestration_shares_one_log(tmp_path) -> None:
     assert len(EventLog.from_jsonl(path)) == sum(
         len(state.events) for state in results.values()
     )
+
+
+def test_a_real_approval_pause_and_resume() -> None:
+    """A gated tool call against a real model: genuinely pauses, then resumes.
+
+    Every approval test elsewhere in the suite uses a fake client that
+    scripts the model into requesting the gated tool. Here the real model
+    decides to call it, on its own, and the pause/resume round trip runs
+    against real API responses on both sides.
+    """
+    calls: list = []
+    agent = Agent(
+        config(requires_approval_for=["get_weather"]),
+        weather_registry(calls),
+        max_tokens=256,
+    )
+
+    paused = agent.run("What is the weather in Paris? Use your tool to find out.")
+
+    assert paused.status is RunStatus.WAITING_APPROVAL, paused.events[-1].payload
+    assert calls == []  # never executed before approval
+    approval_event = paused.events[-1]
+    assert approval_event.type is EventType.APPROVAL_REQUESTED
+    assert approval_event.payload["tool_name"] == "get_weather"
+
+    resumed = agent.resume(
+        paused, approved=True, resolver_note="approved by integration test"
+    )
+
+    assert resumed.status is RunStatus.COMPLETE, resumed.events[-1].payload
+    assert calls == ["Paris"]  # ran exactly once, only after approval
+    assert "18" in (resumed.final_answer or "")
+
+
+def test_a_real_orchestration_runs_independent_nodes_concurrently() -> None:
+    """Two independent real API calls must genuinely overlap in time.
+
+    The fake-client test for this (test_orchestrator.py) uses a
+    threading.Barrier to force overlap deterministically. This is the
+    version that proves the same claim under real network latency and
+    real thread dispatch, with no synthetic synchronization.
+    """
+    orchestrator = Orchestrator(max_workers=2)
+    orchestrator.add_task(
+        TaskNode(
+            id="alpha",
+            agent_config=config("alpha"),
+            goal_template="Reply with exactly the word: alpha",
+        )
+    )
+    orchestrator.add_task(
+        TaskNode(
+            id="beta",
+            agent_config=config("beta"),
+            goal_template="Reply with exactly the word: beta",
+        )
+    )
+
+    log = EventLog(run_id="concurrency-check")
+    results = orchestrator.run(ToolRegistry(), event_log=log)
+
+    assert all(
+        state.status is RunStatus.COMPLETE for state in results.values()
+    ), {k: v.status for k, v in results.items()}
+
+    alpha_events = orchestrator.events_for(log, "alpha")
+    beta_events = orchestrator.events_for(log, "beta")
+    alpha_span = (alpha_events[0].timestamp, alpha_events[-1].timestamp)
+    beta_span = (beta_events[0].timestamp, beta_events[-1].timestamp)
+
+    assert alpha_span[0] <= beta_span[1] and beta_span[0] <= alpha_span[1], (
+        "the two nodes' real API calls did not overlap in time — they may "
+        f"have run sequentially instead of concurrently. alpha={alpha_span} "
+        f"beta={beta_span}"
+    )
+
+
+def test_a_real_recording_raises_divergence_when_asked_too_many_times(
+    tmp_path,
+) -> None:
+    """ReplayDivergenceError against a genuine recording, not a hand-built one.
+
+    Every divergence test elsewhere in the suite constructs its own JSONL
+    by hand. This records one real call, then asks the replay for that
+    exact response one more time than it was ever recorded — proving
+    divergence detection holds against the real shape of a recorded
+    input_hash and response, not just a shape this suite invented.
+    """
+    path = tmp_path / "divergence.jsonl"
+    agent = Agent(config(), ToolRegistry(), max_tokens=64, event_log_path=path)
+    recorded = agent.run("Reply with exactly the word: pong")
+    assert recorded.status is RunStatus.COMPLETE
+
+    response_event = next(
+        event
+        for event in EventLog.from_jsonl(path).get_events()
+        if event.type is EventType.LLM_CALL and event.payload.get("phase") == "response"
+    )
+    input_hash = response_event.payload["input_hash"]
+
+    replay = ReplayLog(path)
+    # Once is fine — this is genuinely what was recorded.
+    assert replay.get_recorded_response(EventType.LLM_CALL, input_hash) is not None
+
+    # Asking again exceeds what was actually recorded for this key.
+    with pytest.raises(ReplayDivergenceError) as excinfo:
+        replay.get_recorded_response(EventType.LLM_CALL, input_hash)
+
+    assert excinfo.value.recorded_count == 1
+    assert excinfo.value.requested_count == 2
+    assert excinfo.value.event_type is EventType.LLM_CALL
