@@ -139,7 +139,13 @@ def test_a_real_run_replays_without_touching_the_api(tmp_path) -> None:
 
     replay_calls: list = []
     replayed = Agent(
-        config(), weather_registry(replay_calls), client=ExplodingClient()
+        config(),
+        weather_registry(replay_calls),
+        client=ExplodingClient(),
+        max_tokens=256,  # must match the recording's config, or every
+                         # request hashes differently and replay diverges —
+                         # this is not a fake-client-only concern; caught
+                         # against a real recording, see docs/agent.md.
     ).run("What is the weather in Paris? Use your tool.", replay_from=path)
 
     assert replayed.status is recorded.status

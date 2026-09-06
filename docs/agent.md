@@ -195,6 +195,36 @@ ahead of the generic exception handler — a diverged replay is a broken
 premise, not an ordinary run outcome, and must never be silently recorded
 as `AGENT_ERROR` and swallowed.
 
+### The replaying `Agent` must be configured identically
+
+The input hash covers the *whole request* — `model`, `max_tokens`,
+`system`, `messages`, `tools`, and anything in `extra_request_params` —
+not just the goal. Two `Agent`s built from the same `AgentConfig` and
+`ToolRegistry` but constructed with a different `max_tokens` (or any other
+request-shaping argument) will build different requests for what looks
+like "the same" call, and replay raises `ReplayMismatchError` — correctly,
+since it genuinely isn't the same recorded call:
+
+```python
+# Recorded with max_tokens=256:
+Agent(config, registry, max_tokens=256, event_log_path=path).run(goal)
+
+# Replaying with the default (16_000) instead of 256 raises
+# ReplayMismatchError on the very first call, even though the goal,
+# config, and registry all look identical:
+Agent(config, registry, client=exploding_client).run(goal, replay_from=path)  # WRONG
+
+# Match every argument that shapes the request:
+Agent(config, registry, client=exploding_client, max_tokens=256).run(goal, replay_from=path)  # correct
+```
+
+This was caught against a genuine recording from the real API, not the
+fake client used in the rest of the test suite — replay strictness doesn't
+distinguish "a meaningful behavioral difference" from "a construction
+argument I forgot to copy," and treats both as a mismatch. That's the
+correct, conservative choice, but it does mean matching the original
+`Agent`'s construction arguments is part of what "the same run" means.
+
 ## Running inside an `Orchestrator`
 
 `run()` and `resume()` both accept `event_log=` precisely so multiple
