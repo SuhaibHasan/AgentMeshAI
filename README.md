@@ -75,10 +75,6 @@ pipeline and an approval-gated pipeline with pause/resume — see
 
 Known and deliberate, so you can judge whether this fits:
 
-- **Thinly exercised against the real API.** The suite is 280 tests, but
-  only four of them (`tests/test_integration.py`, opt-in via
-  `AGENTMESHAI_INTEGRATION=1`) make real calls. Everything else runs
-  against a fake client.
 - **No framework-level retries on model calls.** The SDK itself retries
   `429`/`5xx`/connection errors twice by default (`max_retries=2`); once
   those are exhausted the whole run ends `FAILED` with no
